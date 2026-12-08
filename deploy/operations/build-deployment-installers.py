@@ -6,7 +6,7 @@ BASE = Path(__file__).resolve().parent
 OLD = {
     'procolis-deploy': 'fca4d76a602b0adf7c14f9dfb4e9f875d214dbc1d46bc2afb7a79aa981ad443c',
     'procolis-deploy-report': '8d1d61b0585801832994ea52bb7f3ba8e4df21ac6465cb357cedc7ae8d33cd1f',
-    'procolis-deploy.sudoers': 'a96396c3528c32a33c36de14395b1d56bd64c09978b49e695dd79c3b6e487174',
+    'procolis-deploy.sudoers': 'd1d781ad2b39d9f931b7deab917685b250bc6ceaa7ffc587432a8c996e3e1eb2',
 }
 FILES = {'procolis-deploy': '/usr/local/sbin/procolis-deploy',
          'procolis-deploy-report': '/usr/local/sbin/procolis-deploy-report',

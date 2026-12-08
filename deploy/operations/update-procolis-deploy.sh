@@ -40,7 +40,7 @@ path = Path('/etc/sudoers.d/procolis-deploy')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != 'a96396c3528c32a33c36de14395b1d56bd64c09978b49e695dd79c3b6e487174':
+if hashlib.sha256(path.read_bytes()).hexdigest() != 'd1d781ad2b39d9f931b7deab917685b250bc6ceaa7ffc587432a8c996e3e1eb2':
     raise SystemExit('Version installee inattendue : ' + str(path))
 CHECK_EXISTING
 work=$(mktemp -d /root/procolis-deploy-update.XXXXXXXX)
