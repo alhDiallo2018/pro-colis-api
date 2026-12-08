@@ -30,8 +30,12 @@ if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
 if hashlib.sha256(path.read_bytes()).hexdigest() != 'fca4d76a602b0adf7c14f9dfb4e9f875d214dbc1d46bc2afb7a79aa981ad443c':
     raise SystemExit('Version installee inattendue : ' + str(path))
-if os.path.lexists('/usr/local/sbin/procolis-deploy-report'):
-    raise SystemExit('Installation refusee : fichier deja present ' + '/usr/local/sbin/procolis-deploy-report')
+path = Path('/usr/local/sbin/procolis-deploy-report')
+st = path.lstat()
+if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+    raise SystemExit('Fichier privilegie non protege : ' + str(path))
+if hashlib.sha256(path.read_bytes()).hexdigest() != '8d1d61b0585801832994ea52bb7f3ba8e4df21ac6465cb357cedc7ae8d33cd1f':
+    raise SystemExit('Version installee inattendue : ' + str(path))
 path = Path('/etc/sudoers.d/procolis-deploy')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
@@ -45,7 +49,7 @@ committed=0
 cleanup() {
   if [ "$changed" -eq 1 ] && [ "$committed" -eq 0 ]; then
     install -o root -g root -m 0555 "$work/old-procolis-deploy" "/usr/local/sbin/procolis-deploy"
-    rm -f -- "/usr/local/sbin/procolis-deploy-report"
+    install -o root -g root -m 0555 "$work/old-procolis-deploy-report" "/usr/local/sbin/procolis-deploy-report"
     install -o root -g root -m 0440 "$work/old-procolis-deploy.sudoers" "/etc/sudoers.d/procolis-deploy"
     echo 'Installation interrompue : permissions precedentes restaurees.' >&2
   fi
@@ -53,6 +57,7 @@ cleanup() {
 }
 trap cleanup EXIT
 cp -- "/usr/local/sbin/procolis-deploy" "$work/old-procolis-deploy"
+cp -- "/usr/local/sbin/procolis-deploy-report" "$work/old-procolis-deploy-report"
 cp -- "/etc/sudoers.d/procolis-deploy" "$work/old-procolis-deploy.sudoers"
 cat > "$work/procolis-deploy" <<'PROCOLIS_FILE_0'
 #!/usr/bin/python3 -I
