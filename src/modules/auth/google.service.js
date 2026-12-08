@@ -13,7 +13,11 @@ const invalidChallenge = () => new UnauthorizedError('Cette demande a expiré. R
 const invalidProof = () => new UnauthorizedError('Code incorrect. Vérifiez votre saisie.', 'GOOGLE_PROOF_INVALID');
 
 export function googleConfiguration() {
-  return { enabled: Boolean(env.GOOGLE_WEB_CLIENT_ID), serverClientId: env.GOOGLE_WEB_CLIENT_ID || null };
+  return {
+    enabled: Boolean(env.GOOGLE_WEB_CLIENT_ID),
+    serverClientId: env.GOOGLE_WEB_CLIENT_ID || null,
+    androidClientId: env.GOOGLE_ANDROID_CLIENT_ID || null,
+  };
 }
 
 export async function startGoogle({ idToken }) {

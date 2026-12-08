@@ -17,7 +17,7 @@ import time
 import urllib.request
 
 HELPER = Path('/usr/local/sbin/procolis-deploy')
-HELPER_SHA256 = '8178a618fe9dea7b8f9d12913f45550e3ea93f8f71c16c31a04a29a8f71c2aec'
+HELPER_SHA256 = 'fca4d76a602b0adf7c14f9dfb4e9f875d214dbc1d46bc2afb7a79aa981ad443c'
 CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
 VALUES = {'GOOGLE_WEB_CLIENT_ID': CLIENT}
 PUBLIC_URL = 'https://sendprocolis.com/api/v1/auth/google/config'

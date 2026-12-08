@@ -21,7 +21,7 @@ API = BASE / 'SendProColis-Api'
 WEB = BASE / 'SendProColis-Web'
 REVISIONS = {API: '1e6168d52e0f14d5f7688d3e55e3e64cb6c2565f',
              WEB: '0dac364b1358d7ec920217108f7d40712c740c9b'}
-CLIENT = '856894814285-liup8k5nqvth5f10h2bcnd82obc4v5vi.apps.googleusercontent.com'
+CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
 STATE = Path('/var/lib/procolis-deploy')
 RUNTIME = Path('/etc/procolis/deployment-runtime.json')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8',
