@@ -15,7 +15,11 @@ const invalidProof = () => new UnauthorizedError('Code incorrect. Vérifiez votr
 export function googleConfiguration() {
   return {
     enabled: Boolean(env.GOOGLE_WEB_CLIENT_ID),
-    serverClientId: env.GOOGLE_WEB_CLIENT_ID || null,
+    // serverClientId retourne le client Android pour la compatibilite avec
+    // les versions de l'app mobile qui l'utilisent comme client natif.
+    // webClientId est le client Web utilise par GIS (navigateur).
+    serverClientId: env.GOOGLE_ANDROID_CLIENT_ID || null,
+    webClientId: env.GOOGLE_WEB_CLIENT_ID || null,
     androidClientId: env.GOOGLE_ANDROID_CLIENT_ID || null,
   };
 }
@@ -28,7 +32,8 @@ export async function startGoogle({ idToken }) {
   try {
     // verifyIdToken controle signature, audience, expiration et emetteur.
     // Ne jamais accepter un email/sub transmis directement par le mobile.
-    const ticket = await google.verifyIdToken({ idToken, audience: env.GOOGLE_WEB_CLIENT_ID });
+    const audiences = [env.GOOGLE_WEB_CLIENT_ID, env.GOOGLE_ANDROID_CLIENT_ID].filter(Boolean);
+    const ticket = await google.verifyIdToken({ idToken, audience: audiences });
     claims = ticket.getPayload();
   } catch {
     // Les erreurs du SDK peuvent contenir le jeton fourni : ne pas les propager.

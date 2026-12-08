@@ -12,7 +12,7 @@ spec = importlib.util.spec_from_file_location('google_android_client', Path(__fi
 oauth = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(oauth)
 
-POLICY_WITH_ANDROID = {'enabled': True, 'serverClientId': oauth.WEB_CLIENT, 'androidClientId': None}
+POLICY_WITH_ANDROID = {'enabled': True, 'webClientId': oauth.WEB_CLIENT, 'androidClientId': None}
 
 
 class GoogleAndroidClientTests(unittest.TestCase):
@@ -34,7 +34,7 @@ class GoogleAndroidClientTests(unittest.TestCase):
 
     def test_preflight_fails_if_new_code_not_deployed(self):
         # Ancienne version de l'API : pas de androidClientId dans la reponse.
-        old_policy = {'enabled': True, 'serverClientId': oauth.WEB_CLIENT}
+        old_policy = {'enabled': True, 'webClientId': oauth.WEB_CLIENT}
         with tempfile.TemporaryDirectory() as temporary:
             backup = Path(temporary)
             deploy = Mock()
@@ -46,8 +46,8 @@ class GoogleAndroidClientTests(unittest.TestCase):
         deploy.docker.assert_not_called()
 
     def test_preflight_fails_if_web_client_not_applied(self):
-        # serverClientId incorrect : apply-google-web-client.py n'a pas ete execute.
-        wrong_policy = {'enabled': True, 'serverClientId': 'wrong-client', 'androidClientId': None}
+        # webClientId incorrect : apply-google-web-client.py n'a pas ete execute.
+        wrong_policy = {'enabled': True, 'webClientId': 'wrong-client', 'androidClientId': None}
         with tempfile.TemporaryDirectory() as temporary:
             backup = Path(temporary)
             deploy = Mock()
@@ -55,7 +55,7 @@ class GoogleAndroidClientTests(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(RuntimeError) as ctx:
                     oauth.apply(deploy, backup)
-        self.assertIn('serverClientId', str(ctx.exception))
+        self.assertIn('webClientId', str(ctx.exception))
         deploy.docker.assert_not_called()
 
     def exercise(self, fail=False, secret_changed=False):

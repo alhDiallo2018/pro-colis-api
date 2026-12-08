@@ -374,7 +374,7 @@ process.exit(result.status ?? 1);
     probe('https://sendprocolis.com/api/v1/health')
     result = probe('https://sendprocolis.com/api/v1/auth/google/config')
     if (result.get('enabled') is not True
-            or result.get('serverClientId') != CLIENT
+            or result.get('webClientId') != CLIENT
             or result.get('androidClientId') != ANDROID_CLIENT):
         raise RuntimeError('Configuration Google publique incorrecte.')
     # Rendre la configuration preservee persistante pour les futurs appels

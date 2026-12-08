@@ -28,7 +28,7 @@ path = Path('/usr/local/sbin/procolis-deploy')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != 'fca4d76a602b0adf7c14f9dfb4e9f875d214dbc1d46bc2afb7a79aa981ad443c':
+if hashlib.sha256(path.read_bytes()).hexdigest() != 'd4169c4f591a4893b5d1896cf32cf61c1d5ea72f98ac08b33a0cdc7ea1d7fb51':
     raise SystemExit('Version installee inattendue : ' + str(path))
 path = Path('/usr/local/sbin/procolis-deploy-report')
 st = path.lstat()
@@ -389,7 +389,7 @@ process.exit(result.status ?? 1);
     probe('https://sendprocolis.com/api/v1/health')
     result = probe('https://sendprocolis.com/api/v1/auth/google/config')
     if (result.get('enabled') is not True
-            or result.get('serverClientId') != CLIENT
+            or result.get('webClientId') != CLIENT
             or result.get('androidClientId') != ANDROID_CLIENT):
         raise RuntimeError('Configuration Google publique incorrecte.')
     # Rendre la configuration preservee persistante pour les futurs appels

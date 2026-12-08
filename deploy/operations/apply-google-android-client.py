@@ -22,7 +22,7 @@ import time
 import urllib.request
 
 HELPER = Path('/usr/local/sbin/procolis-deploy')
-HELPER_SHA256 = 'd4169c4f591a4893b5d1896cf32cf61c1d5ea72f98ac08b33a0cdc7ea1d7fb51'
+HELPER_SHA256 = 'edc49093c3de48dde7ad9a88ddd0ce9cfe19bb610a1023df02cd6aa9b48af5b1'
 ANDROID_CLIENT = '856894814285-liup8k5nqvth5f10h2bcnd82obc4v5vi.apps.googleusercontent.com'
 WEB_CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
 VALUES = {'GOOGLE_ANDROID_CLIENT_ID': ANDROID_CLIENT}
@@ -70,7 +70,7 @@ def public_policy():
         result = json.load(response)
     if result.get('success') is not True:
         raise RuntimeError('Politique publique indisponible')
-    return {key: result[key] for key in ('enabled', 'serverClientId', 'androidClientId') if key in result}
+    return {key: result[key] for key in ('enabled', 'webClientId', 'androidClientId') if key in result}
 
 
 def wait_policy(expected):
@@ -106,9 +106,9 @@ def apply(deploy, backup):
             'Le code deploye ne retourne pas encore androidClientId dans '
             '/auth/google/config. Deployer le nouveau code avant ce script.'
         )
-    if current_policy.get('serverClientId') != WEB_CLIENT:
+    if current_policy.get('webClientId') != WEB_CLIENT:
         raise RuntimeError(
-            'serverClientId inattendu (' + str(current_policy.get('serverClientId')) + '). '
+            'webClientId inattendu (' + str(current_policy.get('webClientId')) + '). '
             'Verifier que apply-google-web-client.py a ete execute avec succes.'
         )
     runtime = deploy.RUNTIME
@@ -118,7 +118,7 @@ def apply(deploy, backup):
     original = runtime.read_bytes()
     (backup / 'runtime-before.json').write_bytes(original)
     previous_policy = public_policy()
-    expected_policy = {'enabled': True, 'serverClientId': WEB_CLIENT, 'androidClientId': ANDROID_CLIENT}
+    expected_policy = {'enabled': True, 'webClientId': WEB_CLIENT, 'androidClientId': ANDROID_CLIENT}
     dotenv = deploy.WEB / '.env'
     metadata = dotenv.lstat()
     if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o022

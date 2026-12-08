@@ -68,7 +68,7 @@ def public_policy():
         result = json.load(response)
     if result.get('success') is not True:
         raise RuntimeError('Politique publique indisponible')
-    return {key: result[key] for key in ('enabled', 'serverClientId')}
+    return {key: result[key] for key in ('enabled', 'webClientId') if key in result}
 
 
 def wait_policy(expected):
@@ -101,7 +101,7 @@ def apply(deploy, backup):
     original = runtime.read_bytes()
     (backup / 'runtime-before.json').write_bytes(original)
     previous_policy = public_policy()
-    expected_policy = {'enabled': True, 'serverClientId': CLIENT}
+    expected_policy = {'enabled': True, 'webClientId': CLIENT}
     dotenv = deploy.WEB / '.env'
     metadata = dotenv.lstat()
     if (not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o022
