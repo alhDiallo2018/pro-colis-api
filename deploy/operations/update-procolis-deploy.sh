@@ -28,7 +28,7 @@ path = Path('/usr/local/sbin/procolis-deploy')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != '5299980c4c84a821a508c9be8810442c1d9395e107c98e287d8eb973e1fbb105':
+if hashlib.sha256(path.read_bytes()).hexdigest() != 'fca4d76a602b0adf7c14f9dfb4e9f875d214dbc1d46bc2afb7a79aa981ad443c':
     raise SystemExit('Version installee inattendue : ' + str(path))
 if os.path.lexists('/usr/local/sbin/procolis-deploy-report'):
     raise SystemExit('Installation refusee : fichier deja present ' + '/usr/local/sbin/procolis-deploy-report')
@@ -76,9 +76,10 @@ import urllib.request
 BASE = Path('/home/debian/procolis')
 API = BASE / 'SendProColis-Api'
 WEB = BASE / 'SendProColis-Web'
-REVISIONS = {API: '1e6168d52e0f14d5f7688d3e55e3e64cb6c2565f',
+REVISIONS = {API: 'f6dbc3cfda0602eab7af743761521d4d9e1f9b96',
              WEB: '0dac364b1358d7ec920217108f7d40712c740c9b'}
 CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
+ANDROID_CLIENT = '856894814285-liup8k5nqvth5f10h2bcnd82obc4v5vi.apps.googleusercontent.com'
 STATE = Path('/var/lib/procolis-deploy')
 RUNTIME = Path('/etc/procolis/deployment-runtime.json')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8',
@@ -90,7 +91,7 @@ REPORT_PATH = None
 REPORT = {}
 # Le patch du VPS a ete examine : routage/configuration integres aux commits,
 # remplacement npm install inutile depuis la correction du lockfile Linux.
-REVIEWED_WEB_PATCH = '23aa6d9a273b5395d38335d6a5e85c4b5ff6fd53c9b9bef92ff57e3678172268'
+REVIEWED_WEB_PATCH = 'c87edb6f976c76ffabac5ee7543cee4aa07b53a3f8c0374ac21c402676ae39cc'
 
 
 def report(**values):
@@ -174,7 +175,7 @@ def trusted_tree(repo, debian_uid):
     # modifiables par un tiers qui pourraient detourner les entrees de build.
     for current, directories, files in os.walk(repo, followlinks=False):
         if Path(current) == repo:
-            excluded = {'.git', 'node_modules'} | ({'uploads', 'backups'} if repo == API else set())
+            excluded = {'.git', 'node_modules'} | ({'uploads', 'backups', 'data'} if repo == API else set())
             directories[:] = [name for name in directories if name not in excluded]
         for path in [Path(current), *(Path(current) / name for name in directories + files)]:
             info = path.lstat()
@@ -185,7 +186,11 @@ def trusted_tree(repo, debian_uid):
 
 def validate_config(config):
     """Limiter Docker aux deux services et volumes connus ; aucun acces hote."""
-    for name, container, targets in [('api', 'sendprocolis-api', {'/app/uploads'}),
+    # Bind mount en lecture seule pour exposer les artefacts transit scrappes
+    # (data/ est gitignore, genere par scripts/transit/scrape.mjs). Source figee
+    # au chemin absolu du repo API jumeau pour empecher tout detournement.
+    api_bind = {'source': str(API / 'data'), 'target': '/app/data'}
+    for name, container, targets in [('api', 'sendprocolis-api', {'/app/uploads', '/app/data'}),
                                       ('caddy', 'sendprocolis-caddy', {'/data', '/config'})]:
         service = config['services'][name]
         if service.get('container_name') != container:
@@ -199,6 +204,10 @@ def validate_config(config):
             raise RuntimeError('Reseaux inattendus.')
         expected_sources = {'api-uploads': '/app/uploads'} if name == 'api' else {'caddy-data': '/data', 'caddy-config': '/config'}
         for volume in service.get('volumes', []):
+            if name == 'api' and volume.get('type') == 'bind' and volume.get('target') == api_bind['target']:
+                if volume.get('source') != api_bind['source']:
+                    raise RuntimeError('Source bind inattendue pour ' + api_bind['target'])
+                continue
             if volume.get('type') != 'volume' or volume.get('target') not in targets:
                 raise RuntimeError('Montage Docker non autorise.')
             if expected_sources.get(volume.get('source')) != volume.get('target'):
@@ -251,7 +260,8 @@ def runtime_overlay(values):
     # dollar conserve exactement les secrets existants, sans les regenerer.
     converted = {key: str(value).lower() if isinstance(value, bool) else str(value)
                  for key, value in values.items() if value is not None}
-    converted.update(GOOGLE_WEB_CLIENT_ID=CLIENT, APP_RELEASE=REVISIONS[API], NODE_ENV='production')
+    converted.update(GOOGLE_WEB_CLIENT_ID=CLIENT, GOOGLE_ANDROID_CLIENT_ID=ANDROID_CLIENT,
+                     APP_RELEASE=REVISIONS[API], NODE_ENV='production')
     return {'services': {'api': {'environment': {key: value.replace('$', '$$')
                                                for key, value in converted.items()}}}}
 
@@ -286,8 +296,15 @@ def deploy(backup):
                 or labels.get('com.docker.compose.project.working_dir') != str(WEB)):
             raise RuntimeError('Projet Compose actif inattendu.')
         docker('tag', row['Image'], 'procolis-rollback-' + row['Name'].lstrip('/') + ':' + backup.name)
+    api_bind = {'source': str(API / 'data'), 'target': '/app/data'}
     for row in current:
         for mount in row.get('Mounts', []):
+            if (row.get('Name', '').lstrip('/') == 'sendprocolis-api'
+                    and mount.get('Type') == 'bind'
+                    and mount.get('Destination') == api_bind['target']):
+                if mount.get('Source') != api_bind['source']:
+                    raise RuntimeError('Source bind active inattendue pour ' + api_bind['target'])
+                continue
             if mount.get('Type') != 'volume':
                 raise RuntimeError('Montage actif inattendu.')
             volume = json.loads(docker('volume', 'inspect', mount['Name']))[0]
@@ -366,15 +383,18 @@ process.exit(result.status ?? 1);
     compose('up', '-d', '--no-deps', '--no-build', 'caddy', overlay=True)
     probe('https://sendprocolis.com/api/v1/health')
     result = probe('https://sendprocolis.com/api/v1/auth/google/config')
-    if result.get('enabled') is not True or result.get('serverClientId') != CLIENT:
+    if (result.get('enabled') is not True
+            or result.get('serverClientId') != CLIENT
+            or result.get('androidClientId') != ANDROID_CLIENT):
         raise RuntimeError('Configuration Google publique incorrecte.')
     # Rendre la configuration preservee persistante pour les futurs appels
     # Compose standards avec sudo. Ne jamais copier un .env d'exemple en prod.
     path = WEB / '.env'
     content = path.read_text().splitlines()
-    pattern = re.compile(r'^\s*(?:export\s+)?(?:COMPOSE_FILE|GOOGLE_WEB_CLIENT_ID)\s*=')
+    pattern = re.compile(r'^\s*(?:export\s+)?(?:COMPOSE_FILE|GOOGLE_WEB_CLIENT_ID|GOOGLE_ANDROID_CLIENT_ID)\s*=')
     content = [line for line in content if not pattern.match(line)]
     content += ['GOOGLE_WEB_CLIENT_ID=' + CLIENT,
+                'GOOGLE_ANDROID_CLIENT_ID=' + ANDROID_CLIENT,
                 'COMPOSE_FILE=' + str(WEB / 'docker-compose.yml') + ':' + str(RUNTIME)]
     path.write_text('\n'.join(content) + '\n')
 

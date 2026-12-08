@@ -22,7 +22,7 @@ import time
 import urllib.request
 
 HELPER = Path('/usr/local/sbin/procolis-deploy')
-HELPER_SHA256 = 'fca4d76a602b0adf7c14f9dfb4e9f875d214dbc1d46bc2afb7a79aa981ad443c'
+HELPER_SHA256 = 'd4169c4f591a4893b5d1896cf32cf61c1d5ea72f98ac08b33a0cdc7ea1d7fb51'
 ANDROID_CLIENT = '856894814285-liup8k5nqvth5f10h2bcnd82obc4v5vi.apps.googleusercontent.com'
 WEB_CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
 VALUES = {'GOOGLE_ANDROID_CLIENT_ID': ANDROID_CLIENT}

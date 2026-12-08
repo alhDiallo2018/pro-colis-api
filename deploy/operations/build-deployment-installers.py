@@ -4,7 +4,7 @@ from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 OLD = {
-    'procolis-deploy': '5299980c4c84a821a508c9be8810442c1d9395e107c98e287d8eb973e1fbb105',
+    'procolis-deploy': 'fca4d76a602b0adf7c14f9dfb4e9f875d214dbc1d46bc2afb7a79aa981ad443c',
     'procolis-deploy.sudoers': 'a96396c3528c32a33c36de14395b1d56bd64c09978b49e695dd79c3b6e487174',
 }
 FILES = {'procolis-deploy': '/usr/local/sbin/procolis-deploy',

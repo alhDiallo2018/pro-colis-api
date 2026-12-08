@@ -19,9 +19,10 @@ import urllib.request
 BASE = Path('/home/debian/procolis')
 API = BASE / 'SendProColis-Api'
 WEB = BASE / 'SendProColis-Web'
-REVISIONS = {API: '1e6168d52e0f14d5f7688d3e55e3e64cb6c2565f',
+REVISIONS = {API: 'f6dbc3cfda0602eab7af743761521d4d9e1f9b96',
              WEB: '0dac364b1358d7ec920217108f7d40712c740c9b'}
 CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
+ANDROID_CLIENT = '856894814285-liup8k5nqvth5f10h2bcnd82obc4v5vi.apps.googleusercontent.com'
 STATE = Path('/var/lib/procolis-deploy')
 RUNTIME = Path('/etc/procolis/deployment-runtime.json')
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8',
@@ -202,7 +203,8 @@ def runtime_overlay(values):
     # dollar conserve exactement les secrets existants, sans les regenerer.
     converted = {key: str(value).lower() if isinstance(value, bool) else str(value)
                  for key, value in values.items() if value is not None}
-    converted.update(GOOGLE_WEB_CLIENT_ID=CLIENT, APP_RELEASE=REVISIONS[API], NODE_ENV='production')
+    converted.update(GOOGLE_WEB_CLIENT_ID=CLIENT, GOOGLE_ANDROID_CLIENT_ID=ANDROID_CLIENT,
+                     APP_RELEASE=REVISIONS[API], NODE_ENV='production')
     return {'services': {'api': {'environment': {key: value.replace('$', '$$')
                                                for key, value in converted.items()}}}}
 
@@ -324,15 +326,18 @@ process.exit(result.status ?? 1);
     compose('up', '-d', '--no-deps', '--no-build', 'caddy', overlay=True)
     probe('https://sendprocolis.com/api/v1/health')
     result = probe('https://sendprocolis.com/api/v1/auth/google/config')
-    if result.get('enabled') is not True or result.get('serverClientId') != CLIENT:
+    if (result.get('enabled') is not True
+            or result.get('serverClientId') != CLIENT
+            or result.get('androidClientId') != ANDROID_CLIENT):
         raise RuntimeError('Configuration Google publique incorrecte.')
     # Rendre la configuration preservee persistante pour les futurs appels
     # Compose standards avec sudo. Ne jamais copier un .env d'exemple en prod.
     path = WEB / '.env'
     content = path.read_text().splitlines()
-    pattern = re.compile(r'^\s*(?:export\s+)?(?:COMPOSE_FILE|GOOGLE_WEB_CLIENT_ID)\s*=')
+    pattern = re.compile(r'^\s*(?:export\s+)?(?:COMPOSE_FILE|GOOGLE_WEB_CLIENT_ID|GOOGLE_ANDROID_CLIENT_ID)\s*=')
     content = [line for line in content if not pattern.match(line)]
     content += ['GOOGLE_WEB_CLIENT_ID=' + CLIENT,
+                'GOOGLE_ANDROID_CLIENT_ID=' + ANDROID_CLIENT,
                 'COMPOSE_FILE=' + str(WEB / 'docker-compose.yml') + ':' + str(RUNTIME)]
     path.write_text('\n'.join(content) + '\n')
 
