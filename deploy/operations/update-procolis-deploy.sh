@@ -28,7 +28,7 @@ path = Path('/usr/local/sbin/procolis-deploy')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != 'd4169c4f591a4893b5d1896cf32cf61c1d5ea72f98ac08b33a0cdc7ea1d7fb51':
+if hashlib.sha256(path.read_bytes()).hexdigest() != 'edc49093c3de48dde7ad9a88ddd0ce9cfe19bb610a1023df02cd6aa9b48af5b1':
     raise SystemExit('Version installee inattendue : ' + str(path))
 path = Path('/usr/local/sbin/procolis-deploy-report')
 st = path.lstat()
@@ -81,8 +81,8 @@ import urllib.request
 BASE = Path('/home/debian/procolis')
 API = BASE / 'SendProColis-Api'
 WEB = BASE / 'SendProColis-Web'
-REVISIONS = {API: 'f6dbc3cfda0602eab7af743761521d4d9e1f9b96',
-             WEB: '0dac364b1358d7ec920217108f7d40712c740c9b'}
+REVISIONS = {API: '49b8a2452297a7ffa818692f079689e107f343f3',
+             WEB: '557e6971ec3bbe57339682cf316f11fe0b3c80c1'}
 CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
 ANDROID_CLIENT = '856894814285-liup8k5nqvth5f10h2bcnd82obc4v5vi.apps.googleusercontent.com'
 STATE = Path('/var/lib/procolis-deploy')
