@@ -4,7 +4,7 @@ import { prisma } from '../../config/prisma.js';
 import { env } from '../../config/env.js';
 import { AppError, ConflictError, UnauthorizedError } from '../../utils/errors.js';
 import { compareSecret, hashSecret } from '../../utils/tokens.js';
-import { sendOtpSms } from '../../utils/brevo.js';
+import { sendOtpSms, sendOtpEmail } from '../../utils/brevo.js';
 import { openGoogleSession } from './auth.service.js';
 
 const google = new OAuth2Client();
@@ -132,6 +132,30 @@ export async function sendGooglePhoneOtp({ challengeToken, phone }) {
     await prisma.googleAuthChallenge.updateMany({ where: { tokenHash: digest(challengeToken), otpHash },
       data: { otpHash: null, otpSentAt: null } });
     throw new AppError('Envoi du SMS impossible. Veuillez réessayer.', { statusCode: 503, code: 'OTP_DELIVERY_UNAVAILABLE' });
+  }
+}
+
+export async function sendGoogleEmailOtp({ challengeToken, phone }) {
+  const code = String(randomInt(100000, 1000000));
+  const otpHash = await hashSecret(code);
+  let recipientEmail;
+  await withChallenge(challengeToken, async (tx, challenge) => {
+    if (challenge.linkUserId) throw new ConflictError('Connectez-vous avec le PIN de votre compte existant.');
+    if (challenge.otpSentAt && Date.now() - challenge.otpSentAt.getTime() < 60000) {
+      throw new AppError('Veuillez patienter une minute avant de renvoyer un code.', { statusCode: 429, code: 'OTP_COOLDOWN' });
+    }
+    recipientEmail = challenge.email;
+    await tx.googleAuthChallenge.update({ where: { id: challenge.id }, data: { phone, otpHash, otpSentAt: new Date() } });
+    return { sent: true };
+  });
+  try {
+    const delivery = await sendOtpEmail({ email: recipientEmail, code, purpose: 'inscription' });
+    if (!delivery) throw new Error('OTP delivery unavailable');
+    return { sent: true, retryAfterSeconds: 60 };
+  } catch {
+    await prisma.googleAuthChallenge.updateMany({ where: { tokenHash: digest(challengeToken), otpHash },
+      data: { otpHash: null, otpSentAt: null } });
+    throw new AppError("Envoi de l'email impossible. Veuillez réessayer.", { statusCode: 503, code: 'OTP_DELIVERY_UNAVAILABLE' });
   }
 }
 

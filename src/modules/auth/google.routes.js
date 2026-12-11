@@ -34,6 +34,7 @@ googleRouter.use(authRateLimit);
 googleRouter.post('/', validate(schema({ idToken: z.string().min(20).max(12000) })), handle('auth.google', google.startGoogle));
 googleRouter.post('/link', validate(schema({ challengeToken: token, identifier: z.string().trim().min(3).max(254), pin })), handle('auth.google.link', google.linkGoogle));
 googleRouter.post('/phone-otp', validate(schema({ challengeToken: token, phone })), handle('auth.google.otp', google.sendGooglePhoneOtp));
+googleRouter.post('/email-otp', validate(schema({ challengeToken: token, phone })), handle('auth.google.email-otp', google.sendGoogleEmailOtp));
 googleRouter.post('/register', validate(schema({ challengeToken: token, phone, otpCode: pin,
   fullName: z.string().trim().min(2).max(100), pin, role: z.enum(['client', 'driver']), acceptedTerms: z.literal(true)
 })), handle('auth.google.register', google.registerGoogle));
