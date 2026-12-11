@@ -28,13 +28,13 @@ path = Path('/usr/local/sbin/procolis-deploy')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != '6047bad1d332925b1d7ea21eb35ad73b07d0339c39fcf1d8d2d20bd80df8e948':
+if hashlib.sha256(path.read_bytes()).hexdigest() != '2a9aaea290c244b5955e8c26fe5772aca799b6657d1614fb7ac21e0354d82ea1':
     raise SystemExit('Version installee inattendue : ' + str(path))
 path = Path('/usr/local/sbin/procolis-deploy-report')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != 'fa733d33386486acf2d7a0725b3217e0b4a206e00e963496f548a89bdb21a7a0':
+if hashlib.sha256(path.read_bytes()).hexdigest() != '1ff31f5280a8a4dc16b3a9d990568adfcc5a03efc3618bd077cc19109c2c3f03':
     raise SystemExit('Version installee inattendue : ' + str(path))
 path = Path('/etc/sudoers.d/procolis-deploy')
 st = path.lstat()
@@ -81,8 +81,8 @@ import urllib.request
 BASE = Path('/home/debian/procolis')
 API = BASE / 'SendProColis-Api'
 WEB = BASE / 'SendProColis-Web'
-REVISIONS = {API: '641bd7b94d7c9eaefb92ccbe93508a1d10232fdd',
-             WEB: '204f7e3262a2e8bc7fce2ece7cfc038304857675'}
+REVISIONS = {API: '49314edf5f0547184b456e1e18653839985b0246',
+             WEB: 'cfb7cb4699c981d7198adf6421446c215f0579e4'}
 CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
 ANDROID_CLIENT = '856894814285-liup8k5nqvth5f10h2bcnd82obc4v5vi.apps.googleusercontent.com'
 STATE = Path('/var/lib/procolis-deploy')
@@ -457,8 +457,8 @@ import sys
 
 STATE = Path('/var/lib/procolis-deploy')
 BASE = Path('/home/debian/procolis')
-REVISIONS = {'SendProColis-Api': '641bd7b94d7c9eaefb92ccbe93508a1d10232fdd',
-             'SendProColis-Web': '204f7e3262a2e8bc7fce2ece7cfc038304857675'}
+REVISIONS = {'SendProColis-Api': '49314edf5f0547184b456e1e18653839985b0246',
+             'SendProColis-Web': 'cfb7cb4699c981d7198adf6421446c215f0579e4'}
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'}
 
 
