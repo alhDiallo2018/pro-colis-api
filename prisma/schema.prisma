@@ -1405,6 +1405,28 @@ model GoogleAuthChallenge {
   @@map("google_auth_challenges")
 }
 
+// Code à usage unique généré par /auth/google/callback (flux redirect iOS PWA).
+// Durée de vie : 60 secondes. Consommation atomique via SELECT FOR UPDATE.
+// Stocke soit un userId (kind='session') soit les données du challenge
+// (kind='challenge') — jamais de refresh token ni d'access token.
+model GoogleReturnCode {
+  id                 String    @id @default(uuid()) @db.Uuid
+  codeHash           String    @unique @map("code_hash")
+  kind               String
+  userId             String?   @map("user_id") @db.Uuid
+  challengeToken     String?   @map("challenge_token")
+  challengeStatus    String?   @map("challenge_status")
+  challengeEmail     String?   @map("challenge_email")
+  challengeFullName  String?   @map("challenge_full_name")
+  challengeExpiresAt DateTime? @map("challenge_expires_at") @db.Timestamptz
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  expiresAt          DateTime  @map("expires_at") @db.Timestamptz
+  consumedAt         DateTime? @map("consumed_at") @db.Timestamptz
+
+  @@index([expiresAt])
+  @@map("google_return_codes")
+}
+
 // Une seule position volontaire par chauffeur, indépendante du suivi colis.
 // Elle est supprimée à la désactivation et ignorée après dix minutes.
 model DriverDiscoveryPosition {

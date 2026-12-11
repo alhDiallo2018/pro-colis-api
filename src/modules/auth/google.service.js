@@ -135,6 +135,77 @@ export async function sendGooglePhoneOtp({ challengeToken, phone }) {
   }
 }
 
+// --- Flux redirect iOS PWA ---
+
+export async function startGoogleCallback(idToken) {
+  if (!env.GOOGLE_WEB_CLIENT_ID) {
+    throw new AppError('La connexion Google est momentanément indisponible.', { statusCode: 503, code: 'GOOGLE_UNAVAILABLE' });
+  }
+  let claims;
+  try {
+    const audiences = [env.GOOGLE_WEB_CLIENT_ID, env.GOOGLE_ANDROID_CLIENT_ID].filter(Boolean);
+    const ticket = await google.verifyIdToken({ idToken, audience: audiences });
+    claims = ticket.getPayload();
+  } catch {
+    throw new UnauthorizedError('Connexion Google impossible. Veuillez réessayer.', 'GOOGLE_TOKEN_INVALID');
+  }
+  if (!claims?.sub || !claims.email || claims.email_verified !== true) {
+    throw new UnauthorizedError('Une adresse email Google vérifiée est nécessaire.', 'GOOGLE_EMAIL_UNVERIFIED');
+  }
+  await prisma.googleReturnCode.deleteMany({ where: { expiresAt: { lt: new Date(Date.now() - 86400000) } } });
+  const code = randomBytes(32).toString('hex');
+  const codeHash = digest(code);
+  const expiresAt = new Date(Date.now() + 60000);
+  const existing = await prisma.user.findUnique({ where: { googleSubject: claims.sub } });
+  if (existing) {
+    await prisma.googleReturnCode.create({ data: { codeHash, kind: 'session', userId: existing.id, expiresAt } });
+    return code;
+  }
+  const email = claims.email.trim().toLowerCase();
+  const matching = await prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } });
+  const challengeToken = randomBytes(32).toString('hex');
+  await prisma.googleAuthChallenge.deleteMany({ where: { expiresAt: { lt: new Date(Date.now() - 86400000) } } });
+  const challenge = await prisma.googleAuthChallenge.create({ data: {
+    tokenHash: digest(challengeToken), googleSubject: claims.sub,
+    email, fullName: String(claims.name || '').slice(0, 100),
+    linkUserId: matching?.id || null, expiresAt: new Date(Date.now() + 600000)
+  }});
+  await prisma.googleReturnCode.create({ data: {
+    codeHash, kind: 'challenge',
+    challengeToken,
+    challengeStatus: matching ? 'link_required' : 'profile_required',
+    challengeEmail: email,
+    challengeFullName: challenge.fullName,
+    challengeExpiresAt: challenge.expiresAt,
+    expiresAt
+  }});
+  return code;
+}
+
+export async function redeemGoogleReturnCode({ code }) {
+  const codeHash = digest(code);
+  const result = await prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM google_return_codes WHERE code_hash = ${codeHash} FOR UPDATE`;
+    const orc = await tx.googleReturnCode.findUnique({ where: { codeHash } });
+    if (!orc || orc.consumedAt || orc.expiresAt <= new Date()) {
+      return { error: new UnauthorizedError('Code expiré ou déjà utilisé. Recommencez la connexion.', 'GOOGLE_RETURN_EXPIRED') };
+    }
+    await tx.googleReturnCode.update({ where: { id: orc.id }, data: { consumedAt: new Date() } });
+    if (orc.kind === 'session') {
+      return openGoogleSession(orc.userId, tx);
+    }
+    return {
+      status: orc.challengeStatus,
+      challengeToken: orc.challengeToken,
+      email: orc.challengeEmail,
+      fullName: orc.challengeFullName,
+      expiresAt: orc.challengeExpiresAt
+    };
+  }, { maxWait: 10000, timeout: 15000 });
+  if (result.error) throw result.error;
+  return result;
+}
+
 export async function registerGoogle({ challengeToken, phone, otpCode, fullName, pin, role, acceptedTerms }) {
   if (!acceptedTerms || !['client', 'driver'].includes(role)) throw new ConflictError('Profil ou conditions invalides.');
   const pinHash = await hashSecret(pin);

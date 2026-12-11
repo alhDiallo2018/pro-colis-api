@@ -1,4 +1,5 @@
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import helmet from 'helmet';
 import path from 'node:path';
@@ -61,6 +62,7 @@ app.use(express.json({
   verify: (req, _res, buf) => { req.rawBody = buf; }
 }));
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+app.use(cookieParser());
 // Refuse les clients Android sous `MOBILE_ANDROID_MIN_VERSION_CODE` (défense en
 // profondeur : la gate app reste la première ligne). Désactivé par défaut tant
 // que la version obligatoire n'est pas effectivement disponible sur le store.
