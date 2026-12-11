@@ -34,7 +34,7 @@ path = Path('/usr/local/sbin/procolis-deploy-report')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != '8d1d61b0585801832994ea52bb7f3ba8e4df21ac6465cb357cedc7ae8d33cd1f':
+if hashlib.sha256(path.read_bytes()).hexdigest() != 'de1ef92b9e90657d10fd57637a721640e0b516cf99e7a263355eac731cfccb89':
     raise SystemExit('Version installee inattendue : ' + str(path))
 path = Path('/etc/sudoers.d/procolis-deploy')
 st = path.lstat()
