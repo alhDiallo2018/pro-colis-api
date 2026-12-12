@@ -28,13 +28,13 @@ path = Path('/usr/local/sbin/procolis-deploy')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != '2a9aaea290c244b5955e8c26fe5772aca799b6657d1614fb7ac21e0354d82ea1':
+if hashlib.sha256(path.read_bytes()).hexdigest() != '7dab90d3e049dba85ee65902970270d74983eeab304f38eec02be15a908886d8':
     raise SystemExit('Version installee inattendue : ' + str(path))
 path = Path('/usr/local/sbin/procolis-deploy-report')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != '1ff31f5280a8a4dc16b3a9d990568adfcc5a03efc3618bd077cc19109c2c3f03':
+if hashlib.sha256(path.read_bytes()).hexdigest() != '142b5edabba0f3a6ac418a8b05dbdf551c5240e9604f78f16710ece80f147196':
     raise SystemExit('Version installee inattendue : ' + str(path))
 path = Path('/etc/sudoers.d/procolis-deploy')
 st = path.lstat()
@@ -82,7 +82,7 @@ BASE = Path('/home/debian/procolis')
 API = BASE / 'SendProColis-Api'
 WEB = BASE / 'SendProColis-Web'
 REVISIONS = {API: '49314edf5f0547184b456e1e18653839985b0246',
-             WEB: 'cfb7cb4699c981d7198adf6421446c215f0579e4'}
+             WEB: '27b5386303f910e9819b0eedeaf26e01627f3394'}
 CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
 ANDROID_CLIENT = '856894814285-liup8k5nqvth5f10h2bcnd82obc4v5vi.apps.googleusercontent.com'
 STATE = Path('/var/lib/procolis-deploy')
@@ -458,7 +458,7 @@ import sys
 STATE = Path('/var/lib/procolis-deploy')
 BASE = Path('/home/debian/procolis')
 REVISIONS = {'SendProColis-Api': '49314edf5f0547184b456e1e18653839985b0246',
-             'SendProColis-Web': 'cfb7cb4699c981d7198adf6421446c215f0579e4'}
+             'SendProColis-Web': '27b5386303f910e9819b0eedeaf26e01627f3394'}
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'}
 
 
