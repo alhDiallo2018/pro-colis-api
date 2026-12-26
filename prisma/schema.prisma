@@ -236,6 +236,8 @@ model User {
   journeyEvents             JourneyEvent[]
   routeAlerts               RouteAlert[]
   shipmentDrafts            ShipmentDraft[]
+  businessProfile           BusinessProfile?           @relation("BusinessOwner")
+  businessReviews           BusinessProfile[]          @relation("BusinessReviewer")
   apiKeys                   ApiKey[]                  @relation("ApiKeyCreatedBy")
   // Shuttle operator ownership (role `shuttle_operator`).
   shuttleLines              TransitLine[]             @relation("ShuttleOperatorLines")
@@ -2151,4 +2153,23 @@ model IncidentSeverityLevel {
   @@index([isActive])
   @@index([sortOrder])
   @@map("incident_severity_levels")
+}
+
+// Séparer les informations d'entreprise évite de modifier le rôle ou les sessions du client.
+model BusinessProfile {
+  userId             String    @id @map("user_id") @db.Uuid
+  companyName        String    @map("company_name")
+  contactEmail       String    @map("contact_email")
+  address            String
+  registrationNumber String?   @map("registration_number")
+  status             String    @default("pending")
+  reviewNote         String?   @map("review_note")
+  reviewedById       String?   @map("reviewed_by_id") @db.Uuid
+  reviewedAt         DateTime? @map("reviewed_at") @db.Timestamptz
+  submittedAt        DateTime  @default(now()) @map("submitted_at") @db.Timestamptz
+  owner              User      @relation("BusinessOwner", fields: [userId], references: [id], onDelete: Cascade)
+  reviewer           User?     @relation("BusinessReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([status, submittedAt])
+  @@map("business_profiles")
 }

@@ -4,9 +4,11 @@ const createMock = jest.fn();
 const findManyMock = jest.fn();
 const updateMock = jest.fn();
 const dispatchMock = jest.fn();
+const subscriptionMock = jest.fn();
 
 jest.unstable_mockModule('../src/config/prisma.js', () => ({
   prisma: {
+    apiKey: { findFirst: subscriptionMock },
     webhookDelivery: {
       create: createMock,
       findMany: findManyMock,
@@ -30,6 +32,7 @@ afterEach(() => {
   findManyMock.mockReset();
   updateMock.mockReset();
   dispatchMock.mockReset();
+  subscriptionMock.mockReset();
 });
 
 describe('enqueueWebhook', () => {
@@ -162,4 +165,16 @@ describe('tickWebhookWorker', () => {
     const r = await tickWebhookWorker();
     expect(r).toEqual({ processed: 0 });
   });
+});
+
+test('une clé professionnelle révoquée bloque aussi une livraison déjà en attente', async () => {
+  findManyMock.mockResolvedValueOnce([{ id: '1', partnerKeyId: 'owner:erp', url: 'https://example.org/hook',
+    attempts: 1, secret: 'signature-test', maxAttempts: 3, payload: {}, eventType: 'shipment.updated' }]);
+  subscriptionMock.mockResolvedValueOnce(null);
+  await tickWebhookWorker();
+  expect(subscriptionMock).toHaveBeenCalledWith(expect.objectContaining({
+    where: expect.objectContaining({ active: true, keyId: 'erp', webhookUrl: 'https://example.org/hook' })
+  }));
+  expect(dispatchMock).not.toHaveBeenCalled();
+  expect(updateMock).toHaveBeenCalledWith({ where: { id: '1' }, data: { status: 'dead', lastError: 'subscription_disabled' } });
 });

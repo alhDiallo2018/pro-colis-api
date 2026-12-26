@@ -40,6 +40,9 @@ describe('SCP-030 — ShipmentBatch (expéditions groupées)', () => {
       if (!shipper) shipper = account;
       else otherShipper = account;
     }
+    await prisma.businessProfile.createMany({ data: userIds.map(userId => ({
+      userId, companyName: 'Test Pro', address: 'Dakar', contactEmail: 'test@example.org', status: 'approved'
+    })) });
   });
 
   afterAll(async () => {

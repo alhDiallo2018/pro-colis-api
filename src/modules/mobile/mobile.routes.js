@@ -1,3 +1,6 @@
+import rateLimit from 'express-rate-limit';
+import * as business from '../business/business.controller.js';
+import * as transfer from '../parcels/driver-handover.controller.js';
 import { Router } from 'express';
 import { tripImportRouter } from '../trips/import.routes.js';
 import { authenticate, optionalAuthenticate } from '../../middlewares/auth.middleware.js';
@@ -13,6 +16,28 @@ import * as adminSystemConfigController from '../admin-system-config.controller.
 import * as mobileController from './mobile.controller.js';
 
 export const mobileRouter = Router();
+
+const client = [authenticate, requireRoles('client')];
+const manager = [authenticate, requireRoles('super_admin')];
+mobileRouter.get('/business-shipper/profile', ...client, business.getProfile);
+mobileRouter.post('/business-shipper/profile', ...client, business.submitProfile);
+mobileRouter.get('/business-shipper/available-parcels', ...client, business.requireBusiness, business.availableParcels);
+mobileRouter.get('/admin/business-profiles', ...manager, business.listProfiles);
+mobileRouter.put('/admin/business-profiles/settings', ...manager, business.changeSettings);
+mobileRouter.patch('/admin/business-profiles/:id', ...manager, business.reviewProfile);
+
+const partnerLimit = rateLimit({ windowMs: 60000, limit: 120 });
+mobileRouter.get('/public/business/zones', partnerLimit, business.partner('parcel.write'), business.zones);
+mobileRouter.get('/public/business/parcels', partnerLimit, business.partner('parcel.read'), business.partnerParcels);
+mobileRouter.get('/public/business/parcels/:parcelId', partnerLimit, business.partner('parcel.read'), business.partnerParcels);
+mobileRouter.post('/public/business/parcels', partnerLimit, business.partner('parcel.write'), business.prepareParcel, mobileController.createParcel);
+
+const driver = [authenticate, requireRoles('driver', 'shuttle_operator')];
+const lookupLimit = rateLimit({ windowMs: 60000, limit: 12, keyGenerator: req => req.user.id });
+const confirmLimit = rateLimit({ windowMs: 600000, limit: 6, skipSuccessfulRequests: true,
+  keyGenerator: req => req.user.id, message: { success: false, message: 'Trop d’essais. Réessayez dans dix minutes.' } });
+mobileRouter.post('/driver/handovers/lookup', ...driver, lookupLimit, transfer.lookup);
+mobileRouter.get('/driver/handovers/incoming', ...driver, transfer.incoming);
 
 // ============================================================
 // PROFIL UTILISATEUR
@@ -32,7 +57,7 @@ mobileRouter.get('/client/wallet', authenticate, requireRoles('client'), mobileC
 mobileRouter.put('/client/profile', authenticate, requireRoles('client'), mobileController.updateProfile);
 mobileRouter.get('/client/parcels/my-parcels', authenticate, requireRoles('client'), mobileController.clientParcels);
 mobileRouter.post('/client/parcels/create', authenticate, requireRoles('client'), mobileController.createParcel);
-mobileRouter.post('/client/parcels/bulk-create', authenticate, requireRoles('client'), mobileController.bulkCreateParcels);
+mobileRouter.post('/client/parcels/bulk-create', authenticate, requireRoles('client'), business.requireBusiness, mobileController.bulkCreateParcels);
 mobileRouter.get('/client/parcels/:parcelId', authenticate, requireRoles('client'), mobileController.getParcelDetail);
 mobileRouter.put('/client/parcels/:parcelId', authenticate, requireRoles('client'), mobileController.updateParcel);
 mobileRouter.get('/client/parcels/:parcelId/delivery-code', authenticate, requireRoles('client'), mobileController.clientDeliveryCode);
@@ -256,21 +281,21 @@ mobileRouter.get('/me/referral-rewards', authenticate, mobileController.getMyRef
 // Revendication d'un code de parrainage par le filleul.
 mobileRouter.post('/me/referral/claim', authenticate, mobileController.claimReferral);
 // Dashboard B2B expéditeur professionnel (volumes, SLA, destinations).
-mobileRouter.get('/business-shipper/dashboard', authenticate, mobileController.getBusinessShipperDashboard);
+mobileRouter.get('/business-shipper/dashboard', authenticate, business.requireBusiness, mobileController.getBusinessShipperDashboard);
 // Factures mensuelles synthétisées depuis les colis livrés.
-mobileRouter.get('/business-shipper/invoices', authenticate, mobileController.getBusinessShipperInvoices);
-mobileRouter.get('/business-shipper/invoices/:invoiceId', authenticate, mobileController.getBusinessShipperInvoice);
-mobileRouter.get('/business-shipper/invoices/:invoiceId/pdf', authenticate, mobileController.getBusinessShipperInvoicePdf);
+mobileRouter.get('/business-shipper/invoices', authenticate, business.requireBusiness, mobileController.getBusinessShipperInvoices);
+mobileRouter.get('/business-shipper/invoices/:invoiceId', authenticate, business.requireBusiness, mobileController.getBusinessShipperInvoice);
+mobileRouter.get('/business-shipper/invoices/:invoiceId/pdf', authenticate, business.requireBusiness, mobileController.getBusinessShipperInvoicePdf);
 // Self-service clés API : un business shipper gère ses propres clés sans
 // passer par le super-admin. Chaque mutation ciblant une clé qu'il ne
 // possède pas renvoie 404 (cf. controller — on ne révèle pas l'existence
-// d'une clé tierce). Authenticate suffit : la propriété est vérifiée dans
+// d'une clé tierce). Après validation du compte, la propriété est vérifiée dans
 // chaque handler via `createdById: req.user.id`.
-mobileRouter.get('/business-shipper/api-keys', authenticate, mobileController.listBusinessShipperApiKeys);
-mobileRouter.post('/business-shipper/api-keys', authenticate, mobileController.createBusinessShipperApiKey);
-mobileRouter.post('/business-shipper/api-keys/:keyId/rotate', authenticate, mobileController.rotateBusinessShipperApiKey);
-mobileRouter.patch('/business-shipper/api-keys/:keyId', authenticate, mobileController.updateBusinessShipperApiKey);
-mobileRouter.post('/business-shipper/api-keys/:keyId/deactivate', authenticate, mobileController.deactivateBusinessShipperApiKey);
+mobileRouter.get('/business-shipper/api-keys', authenticate, business.requireBusiness, mobileController.listBusinessShipperApiKeys);
+mobileRouter.post('/business-shipper/api-keys', authenticate, business.requireBusiness, mobileController.createBusinessShipperApiKey);
+mobileRouter.post('/business-shipper/api-keys/:keyId/rotate', authenticate, business.requireBusiness, mobileController.rotateBusinessShipperApiKey);
+mobileRouter.patch('/business-shipper/api-keys/:keyId', authenticate, business.requireBusiness, mobileController.updateBusinessShipperApiKey);
+mobileRouter.post('/business-shipper/api-keys/:keyId/deactivate', authenticate, business.requireBusiness, mobileController.deactivateBusinessShipperApiKey);
 
 // Admin : gestion des clés API partenaires e-commerce.
 const superAdminOnly = requireRoles('super_admin');
@@ -605,14 +630,14 @@ mobileRouter.put('/parcels/:parcelId/customs', authenticate, mobileController.up
 mobileRouter.post('/parcels/:parcelId/customs/sign', authenticate, mobileController.signParcelCustoms);
 
 // Phase 4 — Expéditions groupées (B2B / e-commerce).
-mobileRouter.post('/shipment-batches', authenticate, mobileController.createShipmentBatch);
-mobileRouter.get('/shipment-batches', authenticate, mobileController.listShipmentBatches);
-mobileRouter.get('/shipment-batches/:batchId', authenticate, mobileController.getShipmentBatch);
-mobileRouter.post('/shipment-batches/:batchId/parcels', authenticate, mobileController.attachParcelsToBatch);
-mobileRouter.delete('/shipment-batches/:batchId/parcels/:parcelId', authenticate, mobileController.detachParcelFromBatch);
-mobileRouter.post('/shipment-batches/:batchId/close', authenticate, mobileController.closeShipmentBatch);
-mobileRouter.get('/shipment-batches/:batchId/stop-events', authenticate, mobileController.listShipmentBatchStopEvents);
-mobileRouter.post('/shipment-batches/:batchId/stop-events', authenticate, mobileController.createShipmentBatchStopEvent);
+mobileRouter.post('/shipment-batches', authenticate, business.batchAccess, mobileController.createShipmentBatch);
+mobileRouter.get('/shipment-batches', authenticate, business.batchAccess, mobileController.listShipmentBatches);
+mobileRouter.get('/shipment-batches/:batchId', authenticate, business.batchAccess, mobileController.getShipmentBatch);
+mobileRouter.post('/shipment-batches/:batchId/parcels', authenticate, business.batchAccess, mobileController.attachParcelsToBatch);
+mobileRouter.delete('/shipment-batches/:batchId/parcels/:parcelId', authenticate, business.batchAccess, mobileController.detachParcelFromBatch);
+mobileRouter.post('/shipment-batches/:batchId/close', authenticate, business.batchAccess, mobileController.closeShipmentBatch);
+mobileRouter.get('/shipment-batches/:batchId/stop-events', authenticate, business.batchAccess, mobileController.listShipmentBatchStopEvents);
+mobileRouter.post('/shipment-batches/:batchId/stop-events', authenticate, business.batchAccess, mobileController.createShipmentBatchStopEvent);
 
 // --- Litiges formels (disputes) ---
 mobileRouter.get('/me/disputes', authenticate, mobileController.listMyDisputes);
@@ -623,7 +648,7 @@ mobileRouter.post('/disputes/:disputeId/comments', authenticate, mobileControlle
 // Phase 2 — Correspondances inter-véhicules (handover de colis).
 mobileRouter.post('/parcels/:parcelId/handovers', authenticate, requireRoles('driver', 'shuttle_operator'), mobileController.initiateParcelHandover);
 mobileRouter.get('/parcels/:parcelId/handovers', authenticate, mobileController.listParcelHandovers);
-mobileRouter.post('/parcels/:parcelId/handovers/:handoverId/confirm', authenticate, requireRoles('driver', 'shuttle_operator'), mobileController.confirmParcelHandover);
+mobileRouter.post('/parcels/:parcelId/handovers/:handoverId/confirm', authenticate, requireRoles('driver', 'shuttle_operator'), confirmLimit, mobileController.confirmParcelHandover);
 mobileRouter.post('/parcels/:parcelId/handovers/:handoverId/cancel', authenticate, mobileController.cancelParcelHandover);
 mobileRouter.post(
   '/advertisements/:advertisementId/offers/:offerId/accept',

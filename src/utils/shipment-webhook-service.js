@@ -1,3 +1,4 @@
+import { activeSubscription } from './business-webhooks.js';
 /**
  * Service de diffusion d'événements colis vers les partenaires e-commerce
  * via webhook sortant.
@@ -113,7 +114,8 @@ export async function dispatchShipmentEvent({
   type,
   parcel,
   requiredScope = 'shipments.read',
-  extraPayload = null
+  extraPayload = null,
+  ownerOnly = false
 } = {}) {
   // Les entrées invalides retournent l'ancien shape pour que les callers
   // conditionnels (`if (r.sent === 0)`) ne cassent pas pendant la bascule.
@@ -127,8 +129,21 @@ export async function dispatchShipmentEvent({
     ? { ...extraPayload, ...base }
     : base;
 
-  const partners = await loadActivePartners();
+  const partners = ownerOnly ? [] : await loadActivePartners();
   const eligible = partners.filter((p) => p.scopes.includes(requiredScope));
+  // Les clés libre-service ne reçoivent que les événements de leur expéditeur.
+  // Le préfixe identifie les tentatives à revalider à chaque reprise de la file.
+  if (parcel.senderId) {
+    try {
+      const subscriptions = await prisma.apiKey.findMany({
+        where: { ...activeSubscription, createdById: parcel.senderId },
+        select: { keyId: true, partnerName: true, webhookUrl: true, webhookSecret: true }
+      });
+      for (const sub of subscriptions) eligible.push({ ...sub, keyId: 'owner:' + sub.keyId });
+    } catch (error) {
+      logger.error({ err: error, component: 'shipment-webhook' }, 'Lecture des abonnements impossible');
+    }
+  }
   if (eligible.length === 0) return { queued: 0, eligible: 0 };
 
   // Les tentatives sont désormais persistées : un partenaire down ne perd

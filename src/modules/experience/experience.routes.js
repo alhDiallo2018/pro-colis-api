@@ -1,3 +1,4 @@
+import { requireBusiness } from '../business/business.controller.js';
 import multer from 'multer';
 import { Worker } from 'node:worker_threads';
 import rateLimit from 'express-rate-limit';
@@ -131,7 +132,9 @@ const draftData = z.object({ receiverName: z.string().trim().max(120).default(''
   departureZoneId: z.string().uuid().optional(), arrivalZoneId: z.string().uuid().optional(), description: z.string().max(2000).default(''),
   weight: z.coerce.number().positive().max(100000).optional(), type: z.enum(['document', 'package', 'fragile', 'perishable', 'valuable']).default('package'),
   isUrgent: z.boolean().default(false), isInsured: z.boolean().default(false) }).strict();
-experienceRouter.post('/drafts', client, handle('experience.drafts', async req => {
+// Les brouillons individuels restent ouverts à tous, la préparation en série est professionnelle.
+const checkDraftAccess = (req, res, next) => req.body?.drafts?.length > 1 ? requireBusiness(req, res, next) : next();
+experienceRouter.post('/drafts', client, checkDraftAccess, handle('experience.drafts', async req => {
   const value = parse(z.object({ drafts: z.array(z.object({ id: z.string().uuid(), label: z.string().trim().min(1).max(100), data: draftData })).min(1).max(50) }), req.body);
   if (new Set(value.drafts.map(d => d.id)).size !== value.drafts.length) throw new ValidationError([], 'Identifiants de brouillons répétés');
   await prisma.$transaction(async tx => {
@@ -201,7 +204,7 @@ experienceRouter.post('/events', client, handle('experience.event', async req =>
 
 const importUpload = multer({storage:multer.memoryStorage(),limits:{fileSize:2*1024*1024,files:1}}).single('file');
 const importLimit = rateLimit({windowMs:60000,limit:10,keyGenerator:req=>req.user.id,standardHeaders:true,legacyHeaders:false});
-experienceRouter.post('/imports/preview', client, importLimit, (req,res,next)=>importUpload(req,res,error=>error?fail(res,{status:422,code:'INVALID_IMPORT',message:'Fichier limité à 2 Mo'}):next()), handle('experience.import', async req => {
+experienceRouter.post('/imports/preview', client, requireBusiness, importLimit, (req,res,next)=>importUpload(req,res,error=>error?fail(res,{status:422,code:'INVALID_IMPORT',message:'Fichier limité à 2 Mo'}):next()), handle('experience.import', async req => {
   if(!req.file) throw new ValidationError([], 'Choisissez un fichier CSV ou XLSX');
   // L'analyse s'exécute hors du serveur HTTP, avec mémoire et durée bornées.
   return await new Promise((resolve,reject)=>{

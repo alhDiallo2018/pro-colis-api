@@ -1,3 +1,4 @@
+import { activeSubscription } from './business-webhooks.js';
 /**
  * Queue persistante de livraison des webhooks sortants + worker de reprise.
  *
@@ -84,7 +85,20 @@ export async function enqueueWebhook({
  */
 async function processDelivery(row) {
   const attempt = row.attempts + 1;
+  const publicOnly = row.partnerKeyId?.startsWith('owner:') === true;
+  if (publicOnly) {
+    // Après suspension ou modification de l'adresse, ne plus remettre d'anciens événements.
+    const subscribed = await prisma.apiKey.findFirst({
+      where: { ...activeSubscription, keyId: row.partnerKeyId.slice(6), webhookUrl: row.url, webhookSecret: row.secret },
+      select: { id: true }
+    });
+    if (!subscribed) {
+      await prisma.webhookDelivery.update({ where: { id: row.id }, data: { status: 'dead', lastError: 'subscription_disabled' } });
+      return;
+    }
+  }
   const result = await dispatchWebhook({
+    publicOnly,
     url: row.url,
     secret: row.secret,
     eventType: row.eventType,

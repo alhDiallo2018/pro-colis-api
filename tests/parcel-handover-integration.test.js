@@ -69,6 +69,13 @@ describe('SCP-010 — correspondances inter-véhicules (ParcelHandover)', () => 
   test('cycle complet : initiate → confirm transfère assignedDriverId', async () => {
     const parcel = await createHandoverableParcel();
 
+    const phone = '+2217' + String(Date.now()).slice(-8);
+    await prisma.user.update({ where: { id: driverB.id }, data: { phone } });
+    const lookup = await request(app).post('/api/v1/driver/handovers/lookup').set(authHeader(driverA.token))
+      .send({ parcelId: parcel.id, phone: phone.slice(4) });
+    expect(lookup.status).toBe(200);
+    expect(lookup.body.driver.id).toBe(driverB.id);
+    expect(lookup.body.driver.phone).toBeUndefined();
     const init = await request(app)
       .post(`/api/v1/parcels/${parcel.id}/handovers`)
       .set(authHeader(driverA.token))
@@ -83,6 +90,12 @@ describe('SCP-010 — correspondances inter-véhicules (ParcelHandover)', () => 
     expect(typeof handover.pickupQrToken).toBe('string');
     expect(handover.pickupQrToken.length).toBeGreaterThan(20);
 
+    const pending = await request(app).get('/api/v1/driver/handovers/incoming').set(authHeader(driverB.token));
+    expect(pending.status).toBe(200);
+    expect(pending.body.handovers[0]).toMatchObject({ id: handover.id, parcelId: parcel.id });
+    expect(JSON.stringify(pending.body.handovers)).not.toMatch(/pickupPin|pickupQrToken/);
+    const other = await request(app).get('/api/v1/driver/handovers/incoming').set(authHeader(driverC.token));
+    expect(other.body.handovers).toEqual([]);
     const pin = handover.pickupPin;
     const qr = handover.pickupQrToken;
 

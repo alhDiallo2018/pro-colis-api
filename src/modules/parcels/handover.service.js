@@ -5,7 +5,7 @@ import { generatePickupPin, generatePickupQrToken, hashProof, proofMatches } fro
 // Statuts de colis dans lesquels une correspondance est autorisée. Avant
 // prise en charge le colis n'a pas encore quitté l'expéditeur ; après
 // livraison la responsabilité ne change plus.
-const HANDOVERABLE_PARCEL_STATUSES = Object.freeze([
+export const HANDOVERABLE_PARCEL_STATUSES = Object.freeze([
   'picked_up',
   'in_transit',
   'arrived'
@@ -72,12 +72,15 @@ export async function initiateHandover({ parcelId, actor, body }) {
     // Driver entrant actif ?
     const toDriver = await tx.user.findUnique({
       where: { id: toDriverId },
-      select: { id: true, role: true, status: true }
+      select: { id: true, role: true, status: true, deletedAt: true }
     });
-    if (!toDriver || toDriver.role !== 'driver' || toDriver.status !== 'active') {
+    if (!toDriver || toDriver.deletedAt || toDriver.role !== 'driver' || toDriver.status !== 'active') {
       throw new ValidationError([{ path: 'toDriverId', message: 'Chauffeur entrant inconnu ou inactif' }]);
     }
 
+    // Le verrou du colis, déjà acquis, protège aussi les bases initialisées sans index partiel.
+    const pending = await tx.parcelHandover.findFirst({ where: { parcelId, status: 'pending_pickup' }, select: { id: true } });
+    if (pending) throw new ConflictError('Un transfert est déjà en attente pour ce colis.');
     try {
       const created = await tx.parcelHandover.create({
         data: {
@@ -91,7 +94,7 @@ export async function initiateHandover({ parcelId, actor, body }) {
           status: 'pending_pickup',
           pickupPinHash: hashProof(pin),
           pickupQrTokenHash: hashProof(qr),
-          pickupPinLast4: pin.slice(-4)
+          pickupPinLast4: null
         }
       });
       await notifyHandoverParties(tx, created, 'initiated');
@@ -135,9 +138,10 @@ export async function confirmHandover({ parcelId, handoverId, actor, body }) {
 
     const parcel = await tx.parcel.findUnique({
       where: { id: parcelId },
-      select: { id: true, assignedDriverId: true, deletedAt: true }
+      select: { id: true, assignedDriverId: true, status: true, deletedAt: true }
     });
     if (!parcel || parcel.deletedAt) throw new NotFoundError('Colis introuvable');
+    if (!HANDOVERABLE_PARCEL_STATUSES.includes(parcel.status)) throw new ConflictError('Ce colis ne peut plus être transféré.');
     if (parcel.assignedDriverId !== handover.fromDriverId) {
       throw new ConflictError('L\'assignation du colis a changé depuis l\'initiation');
     }
@@ -164,6 +168,8 @@ export async function cancelHandover({ parcelId, handoverId, actor, body }) {
   const reason = typeof body?.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 500) : null;
 
   return prisma.$transaction(async (tx) => {
+    // Même verrou que la confirmation pour sérialiser les décisions concurrentes.
+    await tx.$queryRaw`SELECT id FROM parcels WHERE id = ${parcelId}::uuid FOR UPDATE`;
     const handover = await tx.parcelHandover.findUnique({ where: { id: handoverId } });
     if (!handover || handover.parcelId !== parcelId) throw new NotFoundError('Correspondance introuvable');
     if (handover.status !== 'pending_pickup') {
@@ -217,7 +223,7 @@ export async function notifyHandoverParties(tx, handover, event, extra = {}) {
         userId: handover.toDriverId,
         type: 'handover_initiated',
         title: 'Nouveau transfert de colis à prendre en charge',
-        body: `Un colis${trackingLabel} vous attend. Scannez le QR et saisissez le PIN du chauffeur sortant pour confirmer.`
+        body: `Un colis${trackingLabel} vous attend. Scannez le QR et saisissez le PIN de remise à six chiffres pour confirmer.`
       });
       if (parcel.senderId) {
         targets.push({
@@ -263,6 +269,9 @@ export async function notifyHandoverParties(tx, handover, event, extra = {}) {
             title: t.title,
             body: t.body,
             data: {
+              // Le même événement est reçu par le client et le chauffeur, avec deux destinations.
+              url: t.userId === parcel.senderId ? '/client/colis/' + handover.parcelId :
+                event === 'initiated' ? '/driver/handovers/confirmer?handoverId=' + handover.id : '/driver/missions',
               handoverId: handover.id,
               parcelId: handover.parcelId,
               event,
@@ -320,7 +329,7 @@ export function serializeHandover(h, { reveal = null } = {}) {
     latitude: h.latitude != null ? Number(h.latitude) : null,
     longitude: h.longitude != null ? Number(h.longitude) : null,
     status: h.status,
-    pickupPinLast4: h.pickupPinLast4,
+    pickupPinLast4: reveal?.pickupPin?.slice(-4) ?? null,
     pickupProofType: h.pickupProofType,
     cancellationReason: h.cancellationReason,
     initiatedAt: h.initiatedAt?.toISOString() ?? null,

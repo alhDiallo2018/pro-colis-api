@@ -38,6 +38,9 @@ beforeAll(async () => {
   );
   staff = { id: account.userId, token: account.accessToken };
   actors.push(staff);
+    await prisma.businessProfile.createMany({ data: [actors[0].id].map(userId => ({
+      userId, companyName: 'Test Pro', address: 'Dakar', contactEmail: 'test@example.org', status: 'approved'
+    })) });
   zone = await prisma.zone.create({
     data: {
       name: `Reliability ${randomUUID()}`,

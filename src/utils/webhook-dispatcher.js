@@ -1,3 +1,4 @@
+import { postBusinessWebhook } from './business-webhooks.js';
 /**
  * Dispatcher de webhooks sortants pour l'API publique e-commerce.
  *
@@ -78,6 +79,7 @@ export async function dispatchWebhook({
   secret,
   eventType,
   data,
+  publicOnly = false,
   timeoutMs
 }) {
   // Préférence : param explicite (tests) > config admin > défaut historique.
@@ -102,7 +104,8 @@ export async function dispatchWebhook({
   const controller = new AbortController();
   const abortTimer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   try {
-    const response = await fetch(url, {
+    const send = publicOnly ? postBusinessWebhook : fetch;
+    const response = await send(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

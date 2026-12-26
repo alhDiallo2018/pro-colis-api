@@ -1,3 +1,4 @@
+import { checkedUrl } from '../../utils/business-webhooks.js';
 import { once, validateRequestId } from '../reliability/idempotency.js';
 import { saveMedia } from '../reliability/media.js';
 import { notifyRouteAlerts } from '../experience/alerts.service.js';
@@ -578,6 +579,24 @@ function statusDescription(status) {
   }[status] || 'Statut mis a jour';
 }
 
+// Les propositions, offres et annulations ont leurs propres transactions.
+// Après commit, signaler aussi ces changements au seul expéditeur abonné,
+// sans rejouer les autres effets métier du parcours chauffeur.
+async function notifyBusinessStatus(parcelOrId) {
+  try {
+    const parcel = typeof parcelOrId === 'string'
+      ? await prisma.parcel.findUnique({ where: { id: parcelOrId }, include: parcelInclude })
+      : parcelOrId;
+    if (!parcel?.senderId) return;
+    await dispatchShipmentEvent({
+      type: parcel.status === 'cancelled' ? 'shipment.cancelled' : 'shipment.updated',
+      parcel, ownerOnly: true
+    });
+  } catch (error) {
+    logger.error({ err: error, component: 'business-status' }, 'Notification de suivi non enregistrée');
+  }
+}
+
 async function changeParcelStatus(req, parcel, status, extra = {}) {
   // Garde défensive : le passage au statut « annulé » est réservé au moteur
   // central d'annulation (`runParcelCancellation`). Aucun appelant ne doit
@@ -1088,7 +1107,7 @@ function buildParcelData(user, body) {
 
   return cleanUndefined({
     trackingNumber: generateTrackingNumber(),
-    senderId: isDriver ? body.senderId || null : body.senderId || user.id,
+    senderId: isDriver ? body.senderId || null : user.role === 'client' ? user.id : body.senderId || user.id,
     senderName: body.senderName || user.fullName,
     senderPhone: body.senderPhone || user.phone,
     senderEmail: body.senderEmail || user.email,
@@ -1257,7 +1276,7 @@ export const createParcel = handle('parcel.create', async (req, res) => {
   return ok(res, { 
     status: 201, 
     message: result.proposedDriverId ? 'Proposition envoyée au chauffeur' : 'Colis créé', 
-    data: { parcel: serializeParcel(result) } 
+    data: { parcel: req.partner ? { id: result.id, trackingNumber: result.trackingNumber, status: result.status } : serializeParcel(result) }
   });
 });
 
@@ -1280,6 +1299,12 @@ export const bulkCreateParcels = handle('parcel.bulkCreate', async (req, res) =>
     throw new ValidationError([{ path: 'body.parcels', message: 'Maximum 200 colis par appel' }]);
   }
 
+  // Résoudre les zones en une seule lecture. Chaque ligne a ensuite sa propre
+  // transaction afin qu’une ligne invalide ne fasse pas perdre les lignes valides.
+  const zoneIds = [...new Set(parcels.flatMap(row => [row?.departureZoneId, row?.arrivalZoneId])
+    .filter(id => typeof id === 'string' && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)))];
+  const zones = await prisma.zone.findMany({ where: { id: { in: zoneIds }, isActive: true }, select: { id: true } });
+  const active = new Set(zones.map(zone => zone.id));
   const results = [];
   for (const row of parcels) {
     try {
@@ -1288,6 +1313,14 @@ export const bulkCreateParcels = handle('parcel.bulkCreate', async (req, res) =>
       // création en respectant les mêmes garde-fous que l'endpoint unitaire.
       if (!row?.receiverName || !row?.receiverPhone || !row?.description || !row?.weight) {
         results.push({ success: false, message: 'Champs colis obligatoires manquants' });
+        continue;
+      }
+      if (!active.has(row.departureZoneId) || !active.has(row.arrivalZoneId) || row.departureZoneId === row.arrivalZoneId) {
+        results.push({ success: false, message: 'Vérifiez les zones de départ et d’arrivée.' });
+        continue;
+      }
+      if (!(Number(row.weight) > 0 && Number(row.weight) <= 100000) || row.driverId || row.senderId) {
+        results.push({ success: false, message: 'Vérifiez le poids et les paramètres de l’envoi.' });
         continue;
       }
       const requestId = validateRequestId(row.requestId);
@@ -1321,12 +1354,15 @@ export const bulkCreateParcels = handle('parcel.bulkCreate', async (req, res) =>
         results.push({ success: false, message: 'Colis créé puis supprimé' });
         continue;
       }
-      results.push({ success: true, parcel: serializeParcel(created) });
+      results.push({ success: true, parcelId: created.id, trackingNumber: created.trackingNumber, parcel: serializeParcel(created) });
     } catch (err) {
       const normalized = normalizeError(err);
+      if (!normalized || normalized.statusCode >= 500) {
+        req.log.error({ action: 'parcel.bulkCreate', requestId: req.requestId, userId: req.user.id, line: results.length + 1, err }, 'Import de colis impossible');
+      }
       results.push({
         success: false,
-        message: normalized?.publicMessage || err?.message || 'Création impossible'
+        message: normalized?.publicMessage || 'Création impossible'
       });
     }
   }
@@ -1726,6 +1762,7 @@ async function runParcelCancellation(req, res, parcel, reason) {
   });
 
   const { outcome, applied } = result;
+  await notifyBusinessStatus(applied.parcel);
 
   // Remboursement réel (hors transaction, appel réseau PayDunya). Le statut
   // retourné reflète l'état réellement constaté, jamais une simulation.
@@ -1989,6 +2026,7 @@ export const respondToProposal = handle('proposal.respond', async (req, res) => 
     'counter': 'Contre-offre envoyée'
   };
 
+  await notifyBusinessStatus(result);
   return ok(res, {
     message: statusMap[action],
     data: { parcel: serializeParcel(result) }
@@ -2102,6 +2140,7 @@ export const respondToCounterProposal = handle('proposal.respondCounter', async 
     return updatedParcel;
   });
 
+  await notifyBusinessStatus(result);
   return ok(res, {
     message: action === 'accept' ? 'Contre-offre acceptée' : 'Contre-offre envoyée',
     data: { parcel: serializeParcel(result) }
@@ -2973,6 +3012,7 @@ export const acceptBid = handle('bid.accept', async (req, res) => {
     return { parcel: updatedParcel, bid: accepted };
   });
 
+  await notifyBusinessStatus(result.parcel);
   return ok(res, { message: 'Offre acceptee', data: { parcel: serializeParcel(result.parcel), bid: serializeBid(result.bid) } });
 });
 
@@ -3367,6 +3407,7 @@ export const driverRespondCounter = handle('bid.respondCounter', async (req, res
     return updatedBid;
   });
 
+  if (accept) await notifyBusinessStatus(result.parcelId);
   return ok(res, {
     message: accept ? 'Offre acceptée' : 'Contre-offre envoyée',
     data: {
@@ -3459,6 +3500,7 @@ export const clientAcceptBid = handle('bid.clientAccept', async (req, res) => {
     return updatedBid;
   });
 
+  await notifyBusinessStatus(result.parcelId);
   return ok(res, {
     message: 'Offre acceptée',
     data: {
@@ -6855,6 +6897,7 @@ export const advertisementOptimizeRoute = handle('advertisements.optimizeRoute',
 // Les secrets `pickupPin` et `pickupQrToken` ne sont exposés qu'à l'initiateur
 // de l'initiation. Ensuite ils ne sont plus accessibles (seul leur hash est persisté).
 export const initiateParcelHandover = handle('parcels.handover.initiate', async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
   const { handover, pickupPin, pickupQrToken } = await svcInitiateHandover({
     parcelId: req.params.parcelId,
     actor: req.user,
@@ -7311,6 +7354,7 @@ export const acceptAdvertisementOffer = handle('advertisements.offerAccept', asy
     return { offer: updatedOffer, parcel: updatedParcel, event };
   });
 
+  await notifyBusinessStatus(result.parcel);
   return ok(res, {
     message: 'Offre acceptee et colis assigne au chauffeur',
     data: {
@@ -8177,7 +8221,7 @@ export const getSystemConfig = handle('super.configGet', async (_req, res) => {
   const config = {};
   for (const row of rows) {
     if (sensitivePatterns.some((p) => p.test(row.key))) continue;
-    if (sensitiveHints.test(row.key)) continue;
+    if (sensitiveHints.test(row.key) || /^(site|social|business)\./.test(row.key)) continue;
     config[row.key] = row.value;
   }
 
@@ -8705,6 +8749,7 @@ export const createBusinessShipperApiKey = handle('businessShipper.apiKeys.creat
   const scopes = sanitizeShipperScopes(req.body?.scopes);
   const webhookUrl = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl.trim() : null;
 
+  if (webhookUrl) checkedUrl(webhookUrl);
   const { keyId, secret } = generateApiKey();
   const keyHash = hashApiSecret(secret);
   const webhookSecret = typeof req.body?.webhookSecret === 'string' && req.body.webhookSecret.length >= 16
@@ -8767,11 +8812,22 @@ export const updateBusinessShipperApiKey = handle('businessShipper.apiKeys.updat
   if (typeof req.body?.partnerName === 'string') data.partnerName = req.body.partnerName.trim();
   if (Array.isArray(req.body?.scopes)) data.scopes = sanitizeShipperScopes(req.body.scopes);
   if (typeof req.body?.webhookUrl === 'string') data.webhookUrl = req.body.webhookUrl.trim() || null;
-  if (typeof req.body?.active === 'boolean') data.active = req.body.active;
+  if (req.body?.webhookUrl === null) data.webhookUrl = null;
+  if (data.partnerName !== undefined && !data.partnerName) throw new ValidationError([], 'Libellé requis.');
+  if (req.body?.active === false) data.active = false;
+  if (!row.active) throw new ConflictError('Cette clé a été désactivée. Créez une nouvelle clé.');
 
+  if (data.webhookUrl) checkedUrl(data.webhookUrl);
+  // Ne pas partager le secret de l'ancienne destination avec le nouveau serveur.
+  // Une livraison en attente est également liée à ce secret dans la file.
+  const hooks = (data.scopes ?? row.scopes).includes('webhook.receive');
+  const nextUrl = data.webhookUrl === undefined ? row.webhookUrl : data.webhookUrl;
+  if (hooks && nextUrl && (nextUrl !== row.webhookUrl || !row.scopes.includes('webhook.receive'))) {
+    data.webhookSecret = generateApiKey().secret;
+  }
   const updated = await prisma.apiKey.update({ where: { id: row.id }, data });
   invalidatePartnersCache();
-  return ok(res, { message: 'Clé API mise à jour', data: { key: serializeApiKey(updated) } });
+  return ok(res, { message: 'Clé API mise à jour', data: { key: serializeApiKey(updated), webhookSecretOnce: data.webhookSecret } });
 });
 
 export const deactivateBusinessShipperApiKey = handle('businessShipper.apiKeys.deactivate', async (req, res) => {
@@ -9075,6 +9131,7 @@ export const getBusinessShipperInvoicePdf = handle('business.shipperInvoicePdf',
   const invoice = summarizeInvoice(parsed.key, parcels);
 
   const lines = [
+    req.business.companyName,
     `Numéro : ${invoice.number}`,
     `Émise le : ${invoice.issuedAt ? invoice.issuedAt.slice(0, 10) : '—'}`,
     `Nombre de colis : ${invoice.parcelCount}`,
@@ -9339,6 +9396,12 @@ export const getAppUpdate = handle('config.appUpdate', async (_req, res) => {
 export const updateSystemConfig = handle('super.configUpdate', async (req, res) => {
   const entries = Object.entries(req.body);
   if (entries.length === 0) throw new ValidationError([{ path: 'body', message: 'Au moins un parametre requis' }]);
+
+  // L'ancien endpoint est aussi accessible au support. Toutes les écritures
+  // du site passent par le contrôleur validé et audité réservé au super admin.
+  if (entries.some(([key]) => /^(site|social|business)\./.test(key))) {
+    throw new ValidationError([{ path: 'body', message: 'Utilisez la configuration système du super administrateur.' }]);
+  }
 
   // Validation des clés `cancellation.*` avant toute écriture : le serveur est
   // la source de vérité et refuse une configuration incohérente (motif mal

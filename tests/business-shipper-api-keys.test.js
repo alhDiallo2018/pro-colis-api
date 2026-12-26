@@ -19,6 +19,9 @@ describe('business-shipper api-keys (self-service)', () => {
     alice = { id: a.body.user.id, token: a.body.accessToken };
     bob = { id: b.body.user.id, token: b.body.accessToken };
     users.push(alice.id, bob.id);
+    await prisma.businessProfile.createMany({ data: users.map(userId => ({
+      userId, companyName: 'Test Pro', address: 'Dakar', contactEmail: 'test@example.org', status: 'approved'
+    })) });
   });
 
   afterAll(async () => {
