@@ -15,6 +15,7 @@
  * éviter une régression sécurité (`PROTECTED_WRITE_KEYS`).
  */
 
+import { SITE_KEYS, SOCIAL_DEFAULTS, validateSiteSetting } from '../utils/site-config.js';
 import { prisma } from '../config/prisma.js';
 import { env } from '../config/env.js';
 import { ok, fail } from '../utils/api-response.js';
@@ -105,7 +106,7 @@ function handle(action, fn) {
 
 function isAllowedKey(key) {
   if (typeof key !== 'string' || key.length === 0 || key.length > 200) return false;
-  if (ALLOWED_SCALAR_KEYS.has(key)) return true;
+  if (SITE_KEYS.includes(key) || ALLOWED_SCALAR_KEYS.has(key)) return true;
   return ALLOWED_PREFIXES.some((prefix) => key.startsWith(prefix));
 }
 
@@ -163,7 +164,7 @@ export const listSystemConfig = handle('systemConfig.list', async (_req, res) =>
 
   return ok(res, {
     message: 'Configuration système',
-    data: { groups, keys, count: keys.length }
+    data: { groups, keys, count: keys.length, defaults: SOCIAL_DEFAULTS }
   });
 });
 
@@ -189,7 +190,7 @@ export const updateSystemConfigKey = handle('systemConfig.update', async (req, r
     throw new ValidationError([{ path: 'body.value', message: 'Champ `value` requis' }]);
   }
 
-  const value = req.body.value;
+  const value = validateSiteSetting(key, req.body.value);
 
   await prisma.$transaction([
     prisma.systemConfig.upsert({
@@ -317,11 +318,12 @@ export const batchUpdateSystemConfig = handle('systemConfig.batchUpdate', async 
     throw new ValidationError(errors);
   }
 
+  const validated = updates.map(({ key, value }) => ({ key, value: validateSiteSetting(key, value) }));
   const now = new Date();
-  const keys = updates.map((u) => u.key);
+  const keys = validated.map((u) => u.key);
 
   await prisma.$transaction([
-    ...updates.map((u) =>
+    ...validated.map((u) =>
       prisma.systemConfig.upsert({
         where: { key: u.key },
         update: { value: u.value, updatedBy: req.user.id, updatedAt: now },

@@ -15,7 +15,7 @@ dispatchRouter.get('/client/dispatch/active', ...client, handle('dispatch.active
 dispatchRouter.post(base, ...client, handle('dispatch.start', async (req, res) =>
   ok(res, { message: 'Recherche lancée', data: await dispatch.start(req.user, req.params.parcelId, req.body) })));
 dispatchRouter.get(base, ...client, handle('dispatch.read', async (req, res) =>
-  ok(res, { data: await dispatch.read(req.user, req.params.parcelId) })));
+  ok(res, { data: await dispatch.read(req.user, req.params.parcelId, { optional: req.query.optional === 'true' }) })));
 dispatchRouter.post(`${base}/stop`, ...client, handle('dispatch.stop', async (req, res) =>
   ok(res, { message: 'Recherche arrêtée', data: await dispatch.stop(req.user, req.params.parcelId) })));
 dispatchRouter.post(`${base}/publish`, ...client, handle('dispatch.publish', async (req, res) => {

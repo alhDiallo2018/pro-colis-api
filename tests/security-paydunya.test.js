@@ -1,3 +1,4 @@
+import { jest } from '@jest/globals';
 import { createHash } from 'node:crypto';
 import request from 'supertest';
 import { app } from '../src/app.js';
@@ -18,6 +19,8 @@ describe('C5/C6 - PayDunya IPN idempotence et sous-paiement', () => {
   const parcelIds = [];
   const tokens = [];
   let clientId;
+  let clientAuth;
+  let driverAuth;
   let driverId;
 
   const ipnHash = createHash('sha512').update(MASTER_KEY).digest('hex');
@@ -51,9 +54,11 @@ describe('C5/C6 - PayDunya IPN idempotence et sous-paiement', () => {
     });
 
     const client = await registerPublic(`78${suffix}`, 'Client PayDunya', 'client');
+    clientAuth = { Authorization: 'Bearer ' + client.body.accessToken };
     clientId = client.body.user.id;
     userIds.push(clientId);
     const driver = await registerPublic(`76${suffix}`, 'Driver PayDunya', 'driver');
+    driverAuth = { Authorization: 'Bearer ' + driver.body.accessToken };
     driverId = driver.body.user.id;
     userIds.push(driverId);
   });
@@ -198,5 +203,44 @@ describe('C5/C6 - PayDunya IPN idempotence et sous-paiement', () => {
     const before = await scorePoints(clientId);
     await ipn({ token: `SCORE-${suffix}-FAILED`, totalAmount: 500, customData: { type: 'score', userId: clientId, points: 500 }, status: 'failed' });
     expect(await scorePoints(clientId)).toBe(before);
+  });
+
+  it('crée la facture au tarif du colis, sans opérateur imposé, et autorise un changement après abandon', async () => {
+    const parcel = await prisma.parcel.create({ data: {
+      trackingNumber: 'PD-CHOICE-' + suffix, senderId: clientId, assignedDriverId: driverId,
+      senderName: 'Expéditeur', senderPhone: '78' + suffix, receiverName: 'Destinataire',
+      receiverPhone: '70' + suffix, description: 'Colis', weight: '1.00',
+      status: 'delivered', paymentChannel: 'platform', paymentMethod: 'paydunya', totalAmount: '5000'
+    } });
+    parcelIds.push(parcel.id);
+    const create = (auth, payload) => request(app).post('/api/v1/payments/paydunya/create').set(auth).send(payload);
+    // Seul le prestataire est simulé. Le contrôle du propriétaire et le
+    // calcul du prix s'exécutent sur la base de test.
+    const outbound = jest.spyOn(globalThis, 'fetch').mockImplementation(async () => ({
+      ok: true, json: async () => ({ response_code: '00', token: 'invoice', response_text: 'https://example.test/checkout' })
+    }));
+    try {
+      const payload = { type: 'parcel', parcelId: parcel.id, amount: 1, method: 'wave' };
+      await create(driverAuth, payload).expect(403);
+      await create(clientAuth, payload).expect(201);
+      const body = JSON.parse(outbound.mock.calls[0][1].body);
+      expect(body.invoice.total_amount).toBe(5000);
+      expect(body.invoice.channels).toBeUndefined();
+      expect(body.actions.cancel_url).toContain('parcelId=' + parcel.id);
+      await request(app).patch('/api/v1/parcels/' + parcel.id + '/payment-channel')
+        .set(clientAuth).send({ paymentChannel: 'cash' }).expect(200);
+      await create(clientAuth, payload).expect(409);
+      expect(outbound).toHaveBeenCalledTimes(1);
+
+      await prisma.wallet.upsert({ where: { userId: driverId }, create: { userId: driverId, commissionDebt: 600 },
+        update: { commissionDebt: 600, balance: 0 } });
+      await create(driverAuth, { type: 'commission_debt', amount: 601 }).expect(422);
+      await create(driverAuth, { type: 'commission_debt' }).expect(201);
+      const commission = JSON.parse(outbound.mock.calls[1][1].body);
+      expect(commission.invoice.total_amount).toBe(600);
+      expect(commission.custom_data).toMatchObject({ type: 'commission_debt', expectedAmount: 600, userId: driverId });
+    } finally {
+      outbound.mockRestore();
+    }
   });
 });

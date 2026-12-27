@@ -76,11 +76,21 @@ app.use(
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     next();
   },
-  express.static(path.resolve(__dirname, '..', env.UPLOAD_LOCAL_DIR))
+  // Explicite pour bloquer aussi les sous-répertoires masqués (.identity).
+  express.static(path.resolve(__dirname, '..', env.UPLOAD_LOCAL_DIR), { dotfiles: 'ignore' })
 );
 
 const apiV1 = express.Router();
 apiV1.use('/health', healthRouter);
+// Les documents publics sont identiques pour Flutter et la PWA. Aucune
+// donnée du compte ni clé active ne doit entrer dans ces fichiers d'exemple.
+apiV1.use('/public/examples', express.static(path.resolve(__dirname, '../public/outputs/procolis-imports'), {
+  index: false, redirect: false, dotfiles: 'ignore',
+  setHeaders(res, file) {
+    res.set('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.set('Content-Disposition', 'attachment; filename="' + path.basename(file) + '"');
+  }
+}));
 apiV1.use('/public/help-audio', (_req, res, next) => { res.set('Cross-Origin-Resource-Policy', 'cross-origin'); next(); }, express.static(path.resolve(__dirname, '../public/help-audio')));
 apiV1.use('/auth', authRouter);
 apiV1.use('/public/garages', garageRouter);

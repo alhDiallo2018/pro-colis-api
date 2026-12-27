@@ -221,9 +221,12 @@ export async function start(user, parcelId, body = {}) {
   return forClient(await advance(id));
 }
 
-export async function read(user, parcelId) {
+export async function read(user, parcelId, { optional = false } = {}) {
   await ownParcel(prisma, user, parcelId);
   const dispatch = await prisma.parcelDispatch.findUnique({ where: { parcelId }, include: dispatchInclude });
+  // La fiche consulte la recherche avant même son lancement. Un résultat
+  // vide n'est permis qu'après vérification du propriétaire du colis.
+  if (optional && !dispatch) return { dispatch: null };
   if (!dispatch) throw new NotFoundError('Demande introuvable');
   return forClient(dispatch.status === 'searching' ? await advance(dispatch.id) : dispatch);
 }
@@ -286,7 +289,9 @@ async function assign(tx, dispatch, offer, price, actor) {
     title: byDriver ? 'Chauffeur trouvé' : 'Votre prix est accepté',
     body: byDriver ? `${shortName(offer.driver.fullName)} vient récupérer votre colis pour ${price} FCFA.`
       : `Le client accepte ${price} FCFA. Vous pouvez aller récupérer le colis.`,
-    data: { parcelId: dispatch.parcelId }
+    // L'application native s'appuie sur le type. Une PWA fermée a aussi
+    // besoin du chemin autorisé pour le rôle qui reçoit la notification.
+    data: { parcelId: dispatch.parcelId, url: byDriver ? '/client/colis/' + dispatch.parcelId : '/driver/missions' }
   } });
   return tx.parcelDispatch.update({ where: { id: dispatch.id }, data: { status: 'accepted' }, include: dispatchInclude });
 }
@@ -353,7 +358,7 @@ export async function respond(user, offerId, body = {}) {
       await tx.notification.create({ data: {
         userId: current.parcel.senderId, parcelId: current.parcelId, senderName: 'PRO COLIS', type: 'dispatch_countered', priority: 'high',
         title: 'Un chauffeur propose son prix', body: `${shortName(user.fullName)} propose ${counterPrice} FCFA.`,
-        data: { parcelId: current.parcelId }
+        data: { parcelId: current.parcelId, url: '/client/colis/' + current.parcelId }
       } });
     }
     return current;

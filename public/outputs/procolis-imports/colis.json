@@ -1,0 +1,11 @@
+{
+  "requestId": "UUID_UNIQUE_A_CONSERVER",
+  "departureZoneId": "UUID_DEPART",
+  "arrivalZoneId": "UUID_ARRIVEE",
+  "receiverName": "Awa Exemple",
+  "receiverPhone": "+221770000001",
+  "receiverAddress": "Mermoz, Dakar",
+  "description": "Boîte de livres",
+  "weight": 2.5,
+  "price": 3500
+}

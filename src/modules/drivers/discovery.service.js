@@ -75,7 +75,9 @@ async function discover(query, actor, scope, mapMode) {
       driverStatus: true, isVerified: true, rating: true, completedDeliveries: true,
       vehicles: { where: vehicleWhere, orderBy: { createdAt: 'desc' }, take: 1,
         select: { type: true, model: true, capacity: true } },
-      ...(near ? { discoveryPosition: { select: { latitude: true, longitude: true, updatedAt: true } } } : {})
+      ...(near ? {
+        membershipInvoices: { where: { plan: 'driver', expiresAt: { gt: new Date() } }, take: 1, select: { paidAt: true } },
+        discoveryPosition: { select: { latitude: true, longitude: true, updatedAt: true } } } : {})
     },
     orderBy: [{ isVerified: 'desc' }, { rating: 'desc' }, { fullName: 'asc' }],
     // En proximité, appliquer take avant le tri exclurait arbitrairement le
@@ -92,7 +94,16 @@ async function discover(query, actor, scope, mapMode) {
     const distance = fresh ? distanceKm(lat, lng, Number(position.latitude), Number(position.longitude)) : null;
     return { driver, distance, updatedAt: fresh ? position.updatedAt : null };
   });
-  if (near) ranked.sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity));
+  // La priorité ne s'applique qu'aux chauffeurs vérifiés avec une position
+  // récente, à tranche d'un kilomètre égale. Aucun filtre de zone, capacité,
+  // disponibilité ou consentement GPS n'est contourné.
+  const featured = item => Boolean(item.distance != null && item.driver.isVerified &&
+    item.driver.membershipInvoices?.[0]?.paidAt);
+  if (near) ranked.sort((a, b) => {
+    const left = a.distance ?? Infinity;
+    const right = b.distance ?? Infinity;
+    return Math.floor(left) - Math.floor(right) || Number(featured(b)) - Number(featured(a)) || left - right;
+  });
   let categories;
   if (mapMode) {
     // La recherche se fait autour du retrait, pas du garage administratif du
@@ -108,6 +119,7 @@ async function discover(query, actor, scope, mapMode) {
   }
   const total = ranked.length;
   const results = ranked.slice(0, limit).map(({ driver, distance, updatedAt }) => ({
+    ...(near ? { featured: featured({ driver, distance }) } : {}),
     ...serializePublicDriver(driver),
     vehicleType: mapMode ? normalizeVehicleType(driver.vehicles[0]?.type) : driver.vehicles[0]?.type ?? null,
     vehicleModel: driver.vehicles[0]?.model ?? null,

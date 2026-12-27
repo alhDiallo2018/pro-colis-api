@@ -12,6 +12,8 @@ backups/*
 npm-debug.log*
 .DS_Store
 *.json
+# Exemple public sans clé ni données clients, livré avec le kit API.
+!public/outputs/procolis-imports/colis.json
 
 # Surcharge Docker locale (service postgres conteneurise)
 docker-compose.override.yml

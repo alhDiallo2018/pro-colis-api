@@ -1,3 +1,4 @@
+import { catalogueDraft } from './catalogue.service.js';
 import { notifyRouteAlerts } from '../experience/alerts.service.js';
 import { createHash } from 'node:crypto';
 import { prisma } from '../../config/prisma.js';
@@ -78,7 +79,9 @@ export function assertNoOverlaps(planned, existing = []) {
 }
 
 export async function scheduleRoute(actor, templateId, body) {
-  if (!isUuid(templateId) || !isUuid(body.requestId)) invalid('requestId', 'Identifiants de trajet et de demande requis');
+  const transit = typeof templateId === 'string' && templateId.startsWith('transit:');
+  const sourceId = transit ? templateId.slice('transit:'.length) : templateId;
+  if (!isUuid(sourceId) || !isUuid(body.requestId)) invalid('requestId', 'Identifiants de trajet et de demande requis');
   if (!Array.isArray(body.departures) || body.departures.length < 1 || body.departures.length > 100) invalid('departures', 'Choisissez entre 1 et 100 départs');
   const departures = body.departures.map((value, i) => {
     if (!value || typeof value.departureAt !== 'string' || !Number.isFinite(Date.parse(value.departureAt))) invalid(`departures.${i}`, 'Horaire invalide');
@@ -96,7 +99,9 @@ export async function scheduleRoute(actor, templateId, body) {
       if (previous.payloadHash !== payloadHash) throw new ConflictError('Cette demande a déjà été utilisée avec un autre planning');
       return { advertisementIds: previous.advertisementIds, replayed: true };
     }
-    const template = await tx.routeTemplate.findFirst({ where: { id: templateId, driverId: actor.id, archivedAt: null } });
+    const template = transit
+      ? { id: sourceId, data: await catalogueDraft(tx, sourceId) }
+      : await tx.routeTemplate.findFirst({ where: { id: templateId, driverId: actor.id, archivedAt: null } });
     if (!template) throw new NotFoundError('Trajet habituel introuvable');
     const now = Date.now();
     if (departures.some(d => d.departureAt.getTime() <= now || d.departureAt.getTime() > now + 90 * 86400000)) invalid('departures', 'Les départs doivent être futurs et prévus dans les 90 prochains jours');
@@ -110,20 +115,36 @@ export async function scheduleRoute(actor, templateId, body) {
     if (price !== null && (!Number.isFinite(Number(price)) || Number(price) <= 0)) invalid('proposedPrice', 'Prix positif requis');
     // Résoudre les zones une seule fois pour les 100 départs possibles.
     const itinerary = await normalizeItinerary(template.data.itinerary, { ...template.data, availableWeight: weight, departureAt: departures[0].departureAt }, tx);
-    const plans = expandDepartures({ ...template.data, itinerary }, departures, weight, price === null ? null : Number(price));
+    // Pour un modèle privé, l'inversion simple reste disponible. Pour les
+    // bus du catalogue, utiliser la vraie ligne retour et ses propres durées.
+    let opposite;
+    if (transit && departures.some(d => d.reverse)) {
+      opposite = await catalogueDraft(tx, sourceId, true);
+      opposite.itinerary = await normalizeItinerary(opposite.itinerary, {
+        ...opposite, availableWeight: weight, departureAt: departures[0].departureAt
+      }, tx);
+    }
+    const forward = { ...template.data, itinerary };
+    const plans = departures.map(departure => {
+      const source = transit && departure.reverse ? opposite : forward;
+      const [plan] = expandDepartures(source, [{ ...departure, reverse: !transit && departure.reverse }],
+        weight, price === null ? null : Number(price));
+      if (transit) plan.transitLineId = source.transitLineId;
+      return plan;
+    });
     const existing = await tx.advertisement.findMany({ where: { status: 'open', metadata: { path: ['transport', 'vehicleId'], equals: transport.vehicleId } }, select: { departureAt: true, metadata: true } });
     assertNoOverlaps(plans, existing);
     const advertisementIds = [];
     for (const plan of plans) {
       const { itinerary: route, ...fields } = plan;
       const ad = await tx.advertisement.create({ data: { ...fields, driverId: actor.id,
-        metadata: { itinerary: route, transport, routeTemplateId: template.id, scheduleRequestId: body.requestId } }, select: { id: true } });
+        metadata: { itinerary: route, transport, ...(!transit && { routeTemplateId: template.id }), scheduleRequestId: body.requestId } }, select: { id: true } });
       await notifyRouteAlerts(tx, { ...plan, id: ad.id, status: 'open', driverId: actor.id, metadata: { itinerary: route } });
       advertisementIds.push(ad.id);
     }
     await tx.routeScheduleBatch.create({ data: { driverId: actor.id, requestId: body.requestId, payloadHash, advertisementIds } });
-    await tx.routeTemplate.update({ where: { id: template.id }, data: { lastUsedAt: new Date() } });
-    await tx.auditLog.create({ data: { actorId: actor.id, actorRole: actor.role, action: 'journey.schedule', entityType: 'route_template', entityId: template.id,
+    if (!transit) await tx.routeTemplate.update({ where: { id: template.id }, data: { lastUsedAt: new Date() } });
+    await tx.auditLog.create({ data: { actorId: actor.id, actorRole: actor.role, action: 'journey.schedule', entityType: transit ? 'transit_line' : 'route_template', entityId: template.id,
       afterData: { count: advertisementIds.length, requestId: body.requestId } } });
     return { advertisementIds, replayed: false };
   }, { timeout: 20000 });

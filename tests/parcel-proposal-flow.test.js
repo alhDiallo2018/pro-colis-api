@@ -1,6 +1,7 @@
-import request from 'supertest';
-import { app } from '../src/app.js';
+import { localHttp } from './local-http.js';
 import { prisma } from '../src/config/prisma.js';
+
+const http = localHttp();
 
 /**
  * Flux « le client choisit son chauffeur » : le colis reste une proposition
@@ -18,7 +19,7 @@ describe('direct driver proposal flow', () => {
   let zoneId;
 
   async function register(prefix, fullName, role) {
-    const response = await request(app).post('/api/v1/auth/register').send({
+    const response = await http.post('/api/v1/auth/register').send({
       phone: `${prefix}${suffix}`,
       fullName,
       pin: '123456',
@@ -84,7 +85,7 @@ describe('direct driver proposal flow', () => {
   });
 
   it('leaves the parcel unassigned until the driver answers', async () => {
-    const created = await request(app)
+    const created = await http
       .post('/api/v1/client/parcels/create')
       .set('Authorization', `Bearer ${clientToken}`)
       .send(newParcelPayload({ driverId }));
@@ -103,7 +104,7 @@ describe('direct driver proposal flow', () => {
     expect(parcel.proposal.canClientAccept).toBe(false);
     expect(parcel.proposal.canDriverAccept).toBe(true);
 
-    const inbox = await request(app)
+    const inbox = await http
       .get('/api/v1/driver/proposals')
       .set('Authorization', `Bearer ${driverToken}`);
     expect(inbox.status).toBe(200);
@@ -111,15 +112,16 @@ describe('direct driver proposal flow', () => {
   });
 
   it('alternates the accept button through the negotiation', async () => {
-    const created = await request(app)
+    const created = await http
       .post('/api/v1/client/parcels/create')
       .set('Authorization', `Bearer ${clientToken}`)
       .send(newParcelPayload({ driverId }));
+    expect(created.status).toBe(201);
     const parcelId = created.body.parcel.id;
     parcelIds.push(parcelId);
 
     // Le chauffeur contre-propose : la main passe au client.
-    const counter = await request(app)
+    const counter = await http
       .post(`/api/v1/driver/proposals/${parcelId}/respond`)
       .set('Authorization', `Bearer ${driverToken}`)
       .send({ action: 'counter', price: 7000, message: 'Trajet plus long que prevu' });
@@ -133,14 +135,14 @@ describe('direct driver proposal flow', () => {
     expect(countered.proposal.canClientAccept).toBe(true);
 
     // Le chauffeur ne peut pas valider son propre prix.
-    const selfAccept = await request(app)
+    const selfAccept = await http
       .post(`/api/v1/driver/proposals/${parcelId}/respond`)
       .set('Authorization', `Bearer ${driverToken}`)
       .send({ action: 'accept' });
     expect(selfAccept.status).toBe(409);
 
     // Le client recontre : la main repasse au chauffeur.
-    const clientCounter = await request(app)
+    const clientCounter = await http
       .post(`/api/v1/client/proposals/${parcelId}/respond-counter`)
       .set('Authorization', `Bearer ${clientToken}`)
       .send({ action: 'counter', price: 6000, message: 'Dernier prix' });
@@ -149,14 +151,14 @@ describe('direct driver proposal flow', () => {
     expect(clientCounter.body.parcel.proposal.lastMessage).toBe('Dernier prix');
 
     // Le client non plus ne valide pas son propre prix.
-    const clientSelfAccept = await request(app)
+    const clientSelfAccept = await http
       .post(`/api/v1/client/proposals/${parcelId}/respond-counter`)
       .set('Authorization', `Bearer ${clientToken}`)
       .send({ action: 'accept' });
     expect(clientSelfAccept.status).toBe(409);
 
     // Le chauffeur accepte : le colis est enfin assigne.
-    const accepted = await request(app)
+    const accepted = await http
       .post(`/api/v1/driver/proposals/${parcelId}/respond`)
       .set('Authorization', `Bearer ${driverToken}`)
       .send({ action: 'accept' });
@@ -168,14 +170,15 @@ describe('direct driver proposal flow', () => {
   });
 
   it('refuses the proposal without assigning the driver', async () => {
-    const created = await request(app)
+    const created = await http
       .post('/api/v1/client/parcels/create')
       .set('Authorization', `Bearer ${clientToken}`)
       .send(newParcelPayload({ driverId }));
+    expect(created.status).toBe(201);
     const parcelId = created.body.parcel.id;
     parcelIds.push(parcelId);
 
-    const rejected = await request(app)
+    const rejected = await http
       .post(`/api/v1/driver/proposals/${parcelId}/respond`)
       .set('Authorization', `Bearer ${driverToken}`)
       .send({ action: 'reject', message: 'Indisponible' });
@@ -189,14 +192,15 @@ describe('direct driver proposal flow', () => {
   });
 
   it('keeps the same turn rule on free-parcel bids', async () => {
-    const created = await request(app)
+    const created = await http
       .post('/api/v1/client/parcels/create')
       .set('Authorization', `Bearer ${clientToken}`)
       .send(newParcelPayload({ isFreeForBidding: true }));
+    expect(created.status).toBe(201);
     const parcelId = created.body.parcel.id;
     parcelIds.push(parcelId);
 
-    const bid = await request(app)
+    const bid = await http
       .post('/api/v1/driver/bids')
       .set('Authorization', `Bearer ${driverToken}`)
       .send({ parcelId, price: 8000, message: 'Je peux le prendre' });
@@ -206,19 +210,19 @@ describe('direct driver proposal flow', () => {
     expect(bid.body.bid.canClientAccept).toBe(true);
 
     // Le client contre : il perd le droit d'accepter.
-    const counter = await request(app)
+    const counter = await http
       .post(`/api/v1/client/bids/${bidId}/counter`)
       .set('Authorization', `Bearer ${clientToken}`)
       .send({ price: 6500, message: 'Mon budget' });
     expect(counter.status).toBe(200);
 
-    const clientSelfAccept = await request(app)
+    const clientSelfAccept = await http
       .post(`/api/v1/client/bids/${bidId}/accept`)
       .set('Authorization', `Bearer ${clientToken}`)
       .send({});
     expect(clientSelfAccept.status).toBe(409);
 
-    const negotiation = await request(app)
+    const negotiation = await http
       .get(`/api/v1/bids/${bidId}/negotiation`)
       .set('Authorization', `Bearer ${driverToken}`);
     expect(negotiation.status).toBe(200);
@@ -227,7 +231,7 @@ describe('direct driver proposal flow', () => {
     expect(negotiation.body.bid.lastMessage).toBe('Mon budget');
     expect(negotiation.body.bid.canAccept).toBe(true);
 
-    const driverAccept = await request(app)
+    const driverAccept = await http
       .post(`/api/v1/driver/bids/${bidId}/respond`)
       .set('Authorization', `Bearer ${driverToken}`)
       .send({ action: 'accept' });

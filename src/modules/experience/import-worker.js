@@ -1,11 +1,10 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { importPreview } from "./imports.js";
+import { importPreview, readRows } from "./imports.js";
 try {
   parentPort.postMessage({
-    result: await importPreview(
-      Buffer.from(workerData.buffer),
-      workerData.filename,
-    ),
+    result: workerData.mode === 'navettes'
+      ? await readRows(Buffer.from(workerData.buffer), workerData.filename)
+      : await importPreview(Buffer.from(workerData.buffer), workerData.filename, workerData.mode === 'bulk'),
   });
 } catch (error) {
   parentPort.postMessage({

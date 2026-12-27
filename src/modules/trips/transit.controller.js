@@ -1,3 +1,4 @@
+import { catalogueDraft } from './catalogue.service.js';
 /**
  * Catalogue public des lignes de bus (DDD / AFTU) + recherche d'arrêts
  * et exposition des voyages actifs (Advertisement + GPS) par ligne.
@@ -75,10 +76,10 @@ export const getTransitLine = handle('transit.lines.detail', async (req, res) =>
 export const searchTransitStops = handle('transit.stops.search', async (req, res) => {
   const q = String(req.query.q ?? '').trim();
   if (q.length < 2) throw new ValidationError([{ path: 'q', message: 'Au moins 2 caractères' }]);
-  // Zones d'arrêts créées par le seed transit, identifiables par leur placeId préfixé.
+  // La recherche inclut les arrêts importés qui utilisent une zone existante.
   const zones = await prisma.zone.findMany({
     where: {
-      placeId: { startsWith: 'transit-stop:' },
+      AND: [{ OR: [{ placeId: { startsWith: 'transit-stop:' } }, { transitStops: { some: {} } }] }],
       OR: [
         { name: { contains: q, mode: 'insensitive' } },
         { displayName: { contains: q, mode: 'insensitive' } },
@@ -150,26 +151,6 @@ export const listTransitLineLive = handle('transit.lines.live', async (req, res)
  * complète côté app (horaire, capacité) avant d'appeler POST /advertisements.
  */
 export const draftFromTransitLine = handle('transit.lines.draft', async (req, res) => {
-  const line = await prisma.transitLine.findUnique({
-    where: { id: req.params.lineId },
-    include: { stops: { include: { zone: true }, orderBy: { order: 'asc' } } },
-  });
-  if (!line) throw new NotFoundError('Ligne introuvable');
-  if (line.stops.length < 2) throw new ValidationError([{ path: 'line', message: 'Ligne sans arrêts' }]);
-
-  const stops = line.stops.map(s => ({
-    zoneId: s.zoneId,
-    offsetMinutes: s.order * 3, // estimation grossière, le chauffeur peut ajuster
-  }));
-
-  return ok(res, {
-    data: {
-      transitLineId: line.id,
-      departureZoneId: line.stops[0].zoneId,
-      arrivalZoneId: line.stops.at(-1).zoneId,
-      departureCity: line.stops[0].zone.city ?? 'Dakar',
-      arrivalCity: line.stops.at(-1).zone.city ?? 'Dakar',
-      itinerary: { serviceType: 'shuttle', lineNumber: line.number, stops },
-    },
-  });
+  const draft = await catalogueDraft(prisma, req.params.lineId);
+  return ok(res, { data: draft });
 });

@@ -74,6 +74,14 @@ describe('demande groupée : le premier chauffeur qui accepte', () => {
     await prisma.$disconnect();
   });
 
+  test('recherche facultative uniquement pour le propriétaire avant le lancement', async () => {
+    const id = await parcel();
+    const result = await request(app).get(url(id)).query({optional:true}).set(as(client)).expect(200);
+    expect(result.body.dispatch).toBeNull();
+    await request(app).get(url(id)).set(as(client)).expect(404);
+    await request(app).get(url(id)).query({optional:true}).set(as(other)).expect(404);
+  });
+
   test('les plus proches du bon véhicule, avec le délai de l’administration', async () => {
     const id = await parcel();
     const { status, body } = await start(id);
@@ -167,6 +175,10 @@ describe('demande groupée : le premier chauffeur qui accepte', () => {
     expect((await request(app).post(url(id, `/offers/${seen.id}/accept`)).set(as(other))).status).toBe(404);
     const done = await request(app).post(url(id, `/offers/${seen.id}/accept`)).set(as(client));
     expect(done.body.dispatch).toMatchObject({ status: 'accepted', price: 2500 });
+    const accepted = await prisma.notification.findFirst({ where: {
+      userId: drivers[0].id, type: 'dispatch_accepted', parcelId: id,
+    } });
+    expect(accepted.data.url).toBe('/driver/missions');
     expect((await prisma.parcel.findUnique({ where: { id } })).assignedDriverId).toBe(drivers[0].id);
   });
 
@@ -178,6 +190,10 @@ describe('demande groupée : le premier chauffeur qui accepte', () => {
     expect((await start(id, { price: 1800 })).body.dispatch).toMatchObject({ price: 1800, round: 1 });
     // Le chauffeur accepte ce qu'il a lu (1 500) : il obtient le prix augmenté.
     expect((await respond(drivers[0], offer.id, { action: 'accept', price: 1500 })).status).toBe(200);
+    const accepted = await prisma.notification.findFirst({ where: {
+      userId: client.id, type: 'dispatch_accepted', parcelId: id,
+    } });
+    expect(accepted.data.url).toBe('/client/colis/' + id);
     expect(Number((await prisma.parcel.findUnique({ where: { id } })).totalAmount)).toBe(1800);
   });
 

@@ -1,4 +1,6 @@
+import { availablePointAction, managedByPoint } from '../modules/parcels/point.js';
 import { transportWords } from './transport-search.js';
+import { pickupPlan } from '../modules/trips/pickup.js';
 import { meaningfulLocationLabel } from './location-label.js';
 import { snapshotToCancellation } from './cancellation.js';
 
@@ -419,6 +421,8 @@ export function serializeParcel(parcel, options = {}) {
   return {
     id: parcel.id,
     trackingNumber: parcel.trackingNumber,
+    managedByPoint: managedByPoint(parcel),
+    pointAction: availablePointAction(viewer, parcel),
     senderId: parcel.senderId,
     senderName: parcel.senderName,
     senderPhone: contact(parcel.senderPhone),
@@ -482,6 +486,11 @@ export function serializeParcel(parcel, options = {}) {
     acceptedPaymentChannels: parcel.acceptedPaymentChannels || [],
     cashCollectionPoint: parcel.cashCollectionPoint,
     cashCollectedAmount,
+    // Un chauffeur a seulement besoin de savoir si la déclaration reste
+    // possible. Ne pas lui transmettre les données du règlement du client.
+    cashCollectionOpen: !parcel.cashCollectedAt && parcel.status !== 'cancelled' &&
+      !['processing', 'completed', 'paid', 'refunded'].includes(parcel.paymentStatus) &&
+      (parcel.paymentChannel ? parcel.paymentChannel === 'cash' : !parcel.paymentMethod || parcel.paymentMethod === 'cash'),
     cashCollectedAt,
     paymentPhoneNumber,
     paymentStatus,
@@ -741,6 +750,7 @@ export function serializeAdvertisement(advertisement, { viewer } = {}) {
     itinerary: advertisement.metadata?.itinerary ?? null,
     transitLineId: advertisement.transitLineId ?? null,
     searchText: transportWords(advertisement).join(' '),
+    pickupPlan: pickupPlan(advertisement),
     transport: advertisement.metadata?.transport ?? null,
     offers: advertisement.offers?.map(offer => serializeAdvertisementOffer({ ...offer, advertisement }, { viewer })) || [],
     createdAt: dateToIso(advertisement.createdAt),

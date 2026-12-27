@@ -64,4 +64,36 @@ describe('trajets habituels et publication groupée',()=>{
   expect(await prisma.advertisement.count({where:{driverId:driver.id}})).toBe(before);
   expect(await prisma.routeScheduleBatch.count({where:{driverId:driver.id,requestId:invalid.requestId}})).toBe(0);
  });
+ test('publie le catalogue dans les deux sens sans doublon ni inversion fictive', async () => {
+  const number = 'KIT' + suffix;
+  const create = async (direction, seq) => prisma.transitLine.create({ data: {
+    operator:'aftu', number, direction, name:number, origin:seq[0].name, destination:seq.at(-1).name,
+    stops:{ create:seq.map((zone, i) => ({ zoneId:zone.id, label:zone.name, order:i+1 })) },
+    metadata:{ timedStops:seq.map((zone,i) => ({zoneId:zone.id, offsetMinutes:i*9})) }
+  }});
+  const go = await create('aller', zones);
+  const body = {requestId: randomUUID(), availableWeight:20, proposedPrice:null,
+    departures:[false,true].map((reverse,i) => ({departureAt:new Date(day+3*86400000+i*3600000).toISOString(),reverse}))};
+  const publish = () => request(app).post('/api/v1/driver/route-templates/transit:'+go.id+'/departures')
+    .set(authHeader(driver.token)).send(body);
+  try {
+    await publish().expect(422);
+    expect(await prisma.advertisement.count({where:{transitLineId:go.id}})).toBe(0);
+    const back = await create('retour', [zones[2],zones[0]]);
+    const result = await publish().expect(201);
+    const replay = await publish().expect(200);
+    expect(replay.body.advertisementIds).toEqual(result.body.advertisementIds);
+    const ads = await prisma.advertisement.findMany({
+      where:{transitLineId:{in:[go.id,back.id]}}, orderBy:{departureAt:'asc'}
+    });
+    expect(ads).toHaveLength(2);
+    expect(ads[0]).toMatchObject({transitLineId:go.id, departureZoneId:zones[0].id, arrivalZoneId:zones[2].id});
+    expect(ads[0].metadata.itinerary.stops[2].offsetMinutes).toBe(18);
+    expect(ads[1]).toMatchObject({transitLineId:back.id, departureZoneId:zones[2].id, arrivalZoneId:zones[0].id});
+    expect(ads[1].metadata.itinerary.stops).toHaveLength(2);
+  } finally {
+    await prisma.advertisement.deleteMany({where:{driverId:driver.id,metadata:{path:['scheduleRequestId'],equals:body.requestId}}});
+    await prisma.transitLine.deleteMany({where:{operator:'aftu',number}});
+  }
+ });
 });

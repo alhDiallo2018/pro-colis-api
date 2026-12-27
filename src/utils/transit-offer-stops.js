@@ -84,3 +84,18 @@ function parseStopOrder(raw, field) {
   }
   return value;
 }
+
+// Un ordre de ligne peut commencer à 1, comporter des trous ou correspondre
+// à un sous-ensemble du trajet. Ne jamais y substituer l'index du tableau.
+export function assignSegmentStops(ad, body, segment, transitLineStops) {
+  if (!ad.transitLineId || !segment) return validateOfferStops(ad, body, { transitLineStops });
+  const resolved = { ...body };
+  for (const [key, zoneId] of [['boardingStopOrder', segment.pickup.zoneId], ['dropOffStopOrder', segment.dropoff.zoneId]]) {
+    const candidates = transitLineStops.filter(s => s.zoneId === zoneId);
+    if (resolved[key] == null && candidates.length === 1) resolved[key] = candidates[0].order;
+    if (!candidates.some(s => s.order === Number(resolved[key]))) {
+      throw new ValidationError([{ path: key, message: 'Arrêt incompatible avec le colis' }], 'Vérifiez les arrêts de cette ligne.');
+    }
+  }
+  return validateOfferStops(ad, resolved, { transitLineStops });
+}

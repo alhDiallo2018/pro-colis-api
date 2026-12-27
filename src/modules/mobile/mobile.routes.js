@@ -1,3 +1,4 @@
+import * as memberships from '../memberships/controller.js';
 import rateLimit from 'express-rate-limit';
 import * as business from '../business/business.controller.js';
 import * as transfer from '../parcels/driver-handover.controller.js';
@@ -8,6 +9,8 @@ import { requireRoles } from '../../middlewares/rbac.middleware.js';
 import * as adminAssistanceController from '../admin-assistance.controller.js';
 import * as adminExpenseController from '../admin-expense.controller.js';
 import * as adminFinanceController from '../admin-finance.controller.js';
+import * as identity from '../identity/controller.js';
+import { receiveImage } from '../identity/files.js';
 import * as adminIdentityController from '../admin-identity.controller.js';
 import * as adminReputationController from '../admin-reputation.controller.js';
 import * as backupController from '../backups/backup.controller.js';
@@ -19,6 +22,9 @@ export const mobileRouter = Router();
 
 const client = [authenticate, requireRoles('client')];
 const manager = [authenticate, requireRoles('super_admin')];
+mobileRouter.get('/me/membership', authenticate, requireRoles('client', 'driver'), memberships.mine);
+mobileRouter.get('/admin/membership-plans', ...manager, memberships.list);
+mobileRouter.put('/admin/membership-plans/:code', ...manager, memberships.update);
 mobileRouter.get('/business-shipper/profile', ...client, business.getProfile);
 mobileRouter.post('/business-shipper/profile', ...client, business.submitProfile);
 mobileRouter.get('/business-shipper/available-parcels', ...client, business.requireBusiness, business.availableParcels);
@@ -232,10 +238,13 @@ mobileRouter.post('/driver/parcels/:parcelId/pay-commission', authenticate, requ
 
 mobileRouter.put('/garage-admin/profile', authenticate, requireRoles('admin'), mobileController.updateProfile);
 mobileRouter.get('/garage-admin/stats', authenticate, requireRoles('admin'), mobileController.garageStats);
+mobileRouter.get('/garage-admin/garages', authenticate, requireRoles('admin'), mobileController.garageDestinations);
 mobileRouter.get('/garage-admin/parcels', authenticate, requireRoles('admin'), mobileController.garageParcels);
 mobileRouter.post('/garage-admin/parcels/create', authenticate, requireRoles('admin'), mobileController.createParcel);
 mobileRouter.get('/garage-admin/parcels/:parcelId', authenticate, requireRoles('admin'), mobileController.getParcelDetail);
 mobileRouter.put('/garage-admin/parcels/:parcelId', authenticate, requireRoles('admin'), mobileController.updateParcel);
+// Le devis est soumis au même périmètre que la confirmation.
+mobileRouter.get('/garage-admin/parcels/:parcelId/cancel/quote', authenticate, requireRoles('admin'), mobileController.getCancellationQuote);
 mobileRouter.put('/garage-admin/parcels/:parcelId/status', authenticate, requireRoles('admin'), mobileController.updateParcelStatus);
 mobileRouter.get('/garage-admin/drivers', authenticate, requireRoles('admin'), mobileController.garageDrivers);
 mobileRouter.get('/garage-admin/reports/daily', authenticate, requireRoles('admin'), mobileController.garageDailyReport);
@@ -335,6 +344,7 @@ mobileRouter.put('/super-admin/garages/:garageId', authenticate, supportWriteRol
 mobileRouter.delete('/super-admin/garages/:garageId', authenticate, supportWriteRoles, mobileController.superAdminDeleteGarage);
 mobileRouter.post('/super-admin/parcels/create', authenticate, supportWriteRoles, mobileController.createParcel);
 mobileRouter.put('/super-admin/parcels/:parcelId', authenticate, supportWriteRoles, mobileController.superAdminUpdateParcel);
+mobileRouter.get('/super-admin/parcels/:parcelId/cancel/quote', authenticate, supportWriteRoles, mobileController.getCancellationQuote);
 mobileRouter.put('/super-admin/parcels/:parcelId/status', authenticate, supportWriteRoles, mobileController.updateParcelStatus);
 mobileRouter.delete('/super-admin/parcels/:parcelId', authenticate, supportWriteRoles, mobileController.cancelParcel);
 mobileRouter.post('/super-admin/payments/:paymentId/validate-cash', authenticate, supportWriteRoles, mobileController.validateCashDeclaration);
@@ -577,9 +587,14 @@ mobileRouter.get('/search/parcels', authenticate, mobileController.searchParcels
 // IDENTITY VERIFICATION
 // ============================================================
 
-mobileRouter.post('/identity/verify', authenticate, mobileController.createIdentityVerification);
-mobileRouter.post('/identity/upload', authenticate, mobileController.identityUpload);
-mobileRouter.get('/identity/status', authenticate, mobileController.identityStatus);
+const owner = [authenticate, requireRoles('driver')];
+const reader = requireRoles('super_admin', 'admin', 'support', 'support_technique', 'support_commercial');
+const reviewer = requireRoles('super_admin', 'admin', 'support');
+// L'ancien point d'entrée /verify ne doit plus créer de demandes vides.
+mobileRouter.post(['/identity/upload', '/identity/verify'], ...owner, receiveImage, identity.upload);
+mobileRouter.get('/identity/status', ...owner, identity.status);
+mobileRouter.delete('/identity/documents/:verificationId', ...owner, identity.remove);
+mobileRouter.get('/identity/documents/:verificationId/:side', authenticate, identity.image);
 
 // TRANSIT (catalogue public DDD / AFTU) : routes déplacées dans
 // `src/modules/trips/transit.routes.js`, montées sous `/transit` depuis `app.js`.
@@ -602,11 +617,16 @@ mobileRouter.delete('/advertisements/:advertisementId/live', authenticate, requi
 mobileRouter.get('/advertisements', optionalAuthenticate, mobileController.listAdvertisements);
 mobileRouter.get('/advertisements/my', authenticate, mobileController.myAdvertisements);
 mobileRouter.get('/advertisements/drivers', optionalAuthenticate, mobileController.listAdvertisements);
-mobileRouter.post('/advertisements', authenticate, requireRoles('driver', 'shuttle_operator'), mobileController.createAdvertisement);
+const deskWriters = requireRoles('admin', 'super_admin', 'support');
+mobileRouter.get('/staff/departure-drivers', authenticate, deskWriters, mobileController.departureDriverOptions);
+mobileRouter.post('/staff/parcels/:parcelId/point', authenticate, deskWriters, mobileController.pointParcelStep);
+mobileRouter.post('/advertisements', authenticate, requireRoles('driver', 'shuttle_operator', 'admin', 'super_admin', 'support'), mobileController.createAdvertisement);
 mobileRouter.get('/advertisements/stats', authenticate, mobileController.advertisementStats);
 mobileRouter.get('/advertisements/:advertisementId', optionalAuthenticate, mobileController.advertisementDetail);
 mobileRouter.put('/advertisements/:advertisementId', authenticate, mobileController.updateAdvertisement);
 mobileRouter.delete('/advertisements/:advertisementId', authenticate, mobileController.deleteAdvertisement);
+mobileRouter.post('/advertisements/:advertisementId/offers/:offerId/pickup-pin', authenticate, requireRoles('client'), mobileController.senderPickupPin);
+mobileRouter.post('/advertisements/:advertisementId/pickup-window', authenticate, requireRoles('driver'), mobileController.setPickupWindow);
 mobileRouter.post('/advertisements/:advertisementId/close', authenticate, mobileController.closeAdvertisement);
 mobileRouter.post('/advertisements/:advertisementId/offers', authenticate, requireRoles('client'), mobileController.createAdvertisementOffer);
 mobileRouter.get('/advertisements/:advertisementId/offers', authenticate, mobileController.advertisementOffers);
@@ -740,11 +760,11 @@ mobileRouter.delete('/super-admin/assistances/:assistanceId', authenticate, requ
 // SUPER ADMIN - IDENTITY VERIFICATIONS (KYC)
 // ============================================================
 
-mobileRouter.get('/super-admin/identity-verifications', authenticate, supportReadRoles, adminIdentityController.listIdentityVerifications);
-mobileRouter.post('/super-admin/identity-verifications/:verificationId/approve', authenticate, supportWriteRoles, adminIdentityController.approveIdentity);
-mobileRouter.post('/super-admin/identity-verifications/:verificationId/reject', authenticate, supportWriteRoles, adminIdentityController.rejectIdentity);
-mobileRouter.post('/super-admin/identity-verifications/:verificationId/request-info', authenticate, supportWriteRoles, adminIdentityController.requestInfoIdentity);
-mobileRouter.delete('/super-admin/identity-verifications/:verificationId', authenticate, supportWriteRoles, adminIdentityController.deleteIdentity);
+mobileRouter.get('/super-admin/identity-verifications', authenticate, reader, adminIdentityController.listIdentityVerifications);
+mobileRouter.post('/super-admin/identity-verifications/:verificationId/approve', authenticate, reviewer, adminIdentityController.approveIdentity);
+mobileRouter.post('/super-admin/identity-verifications/:verificationId/reject', authenticate, reviewer, adminIdentityController.rejectIdentity);
+mobileRouter.post('/super-admin/identity-verifications/:verificationId/request-info', authenticate, reviewer, adminIdentityController.requestInfoIdentity);
+mobileRouter.delete('/super-admin/identity-verifications/:verificationId', authenticate, supportWriteRoles, identity.remove);
 
 // ============================================================
 // SUPER ADMIN - EXPENSES

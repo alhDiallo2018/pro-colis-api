@@ -1,14 +1,23 @@
+import { requireMembership } from '../memberships/service.js';
 import { randomInt } from 'node:crypto';
 import { PROTECTED_WRITE_KEYS } from '../admin-system-config.controller.js';
+import { checkPointStep, managedByPoint, pointStep } from '../parcels/point.js';
+import { delegatedDriver, departureDrivers } from '../trips/staff.js';
+import { directReservation, issuePickupPin, verifyPickup } from '../trips/pickup-proof.js';
+import { checkAssignment, checkVersion, garageOf, prepareStaffParcel, queueCounts,
+  monthlyActivity, requireWriter, staffQuery, staffRoles, staffScope, validateGarageLink } from '../parcels/staff.js';
+import { channelOf, legacyOnline, lockParcel, parcelAmount, paymentFields,
+  recordCashCommission, requireOpen, requirePayer } from '../parcels/payment.js';
 import { checkedUrl } from '../../utils/business-webhooks.js';
+import { SITE_KEYS, publicSiteConfig } from '../../utils/site-config.js';
 import { once, validateRequestId } from '../reliability/idempotency.js';
 import { saveMedia } from '../reliability/media.js';
 import { notifyRouteAlerts } from '../experience/alerts.service.js';
 import { rememberRoute, saveExistingRoute, scheduleRoute } from '../trips/templates.service.js';
 import { registeredTransport, startJourneyLive, updateJourneyLive, stopJourneyLive, liveJourneys } from '../trips/live.service.js';
-import { normalizeItinerary, segmentFor, assertSegmentCapacity } from '../trips/itinerary.js';
+import { normalizeItinerary, assertSegmentCapacity } from '../trips/itinerary.js';
 import { VEHICLE_TYPES, normalizeVehicleType, vehicleTypeFilter } from '../../utils/vehicle-types.js';
-import { coordinate, discoverDrivers, discoverDriverMap } from '../drivers/discovery.service.js';
+import { coordinate, discoverDrivers, discoverDriverMap, distanceKm } from '../drivers/discovery.service.js';
 import { resolveZoneRef } from '../zones/zone.controller.js';
 import bcrypt from 'bcryptjs';
 import { env } from '../../config/env.js';
@@ -54,8 +63,9 @@ import { planReferralTrigger } from '../../utils/referral-trigger-service.js';
 import { sendParcelStatusWhatsApp } from '../../utils/whatsapp.js';
 import { dispatchShipmentEvent } from '../../utils/shipment-webhook-service.js';
 import { aggregateShipperStats } from '../../utils/business-shipper-stats.js';
-import { validateOfferStops } from '../../utils/transit-offer-stops.js';
 import { matchesTransport } from '../../utils/transport-search.js';
+import { nextPickupWindow, pickupDeadline, supportsPickup, parseExpressParcel } from '../trips/pickup.js';
+import { assignSegmentStops } from '../../utils/transit-offer-stops.js';
 import { optimizeTour } from '../../utils/tour-optimizer.js';
 import { estimateShipping as estimateInternationalShipping } from '../../utils/international-carriers.js';
 import { buildTextPdf, suggestTruncate } from '../../utils/invoice-pdf.js';
@@ -229,9 +239,7 @@ function lastOfferSide(bid) {
 // empêche deux acceptations simultanées ; une offre ancienne ne peut pas
 // ranimer un colis annulé, en route ou déjà livré.
 async function lockOpenBid(tx, parcelId, bidId) {
-  await tx.$queryRaw`SELECT id FROM parcels WHERE id = ${parcelId}::uuid FOR UPDATE`;
-  const parcel = await tx.parcel.findFirst({ where: { id: parcelId, deletedAt: null } });
-  if (!parcel) throw new NotFoundError('Colis introuvable');
+  const parcel = await lockParcel(tx, parcelId);
   if (parcel.assignedDriverId || !['pending', 'free', 'negotiating'].includes(parcel.status)) {
     throw new ConflictError('Ce colis n’est plus disponible.');
   }
@@ -458,11 +466,7 @@ function handle(action, fn) {
 }
 
 function parcelAccessWhere(user, parcelId) {
-  if (user.role === 'super_admin') return { id: parcelId };
-  if (user.role === 'support') return { id: parcelId };
-  if (user.role === 'support_technique' || user.role === 'support_commercial') {
-    return { id: parcelId };
-  }
+  if (staffRoles.includes(user.role)) return { id: parcelId, ...staffScope(user) };
   if (user.role === 'client') return { id: parcelId, senderId: user.id };
   if (user.role === 'driver') {
     return {
@@ -471,12 +475,6 @@ function parcelAccessWhere(user, parcelId) {
         { assignedDriverId: user.id },
         { proposedDriverId: user.id }
       ]
-    };
-  }
-  if (user.role === 'admin') {
-    return {
-      id: parcelId,
-      OR: [{ departureGarageId: user.garageId }, { arrivalGarageId: user.garageId }]
     };
   }
   return { id: parcelId, senderId: '__none__' };
@@ -621,7 +619,17 @@ async function notifyBusinessStatus(parcelOrId) {
   }
 }
 
-async function changeParcelStatus(req, parcel, status, extra = {}) {
+// Le circuit de guichet n'est activé que par cette route authentifiée.
+// Le paramètre séparé empêche un corps de requête chauffeur de l'activer.
+export const pointParcelStep = handle('parcel.point', async (req, res) => {
+  requireWriter(req.user);
+  const step = pointStep(req.body.action);
+  const parcel = await findAccessibleParcel(req.user, req.params.parcelId);
+  const result = await changeParcelStatus(req, parcel, step.status, { description: step.description }, step);
+  return ok(res, { message: step.description, data: { parcel: serializeParcel(result.parcel, { viewer: req.user }) } });
+});
+
+async function changeParcelStatus(req, parcel, status, extra = {}, point = null) {
   // Garde défensive : le passage au statut « annulé » est réservé au moteur
   // central d'annulation (`runParcelCancellation`). Aucun appelant ne doit
   // contourner pénalité/remboursement/snapshot par un simple changement de statut.
@@ -631,6 +639,22 @@ async function changeParcelStatus(req, parcel, status, extra = {}) {
 
   const previousStatus = parcel.status;
   const result = await prisma.$transaction(async (tx) => {
+    if (req.user.role === 'driver' && (!parcel.pickupDate || ['confirmed', 'picked_up'].includes(status))) {
+      const pickupError = await verifyPickup(tx, parcel, req.user.id, status, req.body.pickupPin);
+      if (pickupError) return { pickupError };
+    }
+    if (staffRoles.includes(req.user.role)) {
+      // Deux agents peuvent ouvrir la même mission. Relire sous verrou avant
+      // toute affectation et ne jamais court-circuiter la preuve de livraison.
+      const fresh = await lockParcel(tx, parcel.id);
+      checkVersion(fresh, req.body.updatedAt ?? parcel.updatedAt.toISOString());
+      if (point) {
+        const pickupError = await checkPointStep(tx, req.user, fresh, point, req.body.otp);
+        if (pickupError) return { pickupError };
+      } else {
+        await checkAssignment(tx, req.user, fresh, extra.driverId);
+      }
+    }
     const updated = await tx.parcel.update({
       where: { id: parcel.id },
       data: cleanUndefined({
@@ -643,6 +667,7 @@ async function changeParcelStatus(req, parcel, status, extra = {}) {
       include: parcelInclude
     });
 
+    if (status === 'delivered') await recordCashCommission(tx, updated);
     const driverId = updated.assignedDriverId;
     if (driverId && parcel.status !== status) {
       if (status === 'delivered') {
@@ -668,12 +693,14 @@ async function changeParcelStatus(req, parcel, status, extra = {}) {
         userId: req.user.id,
         userName: req.user.fullName,
         userRole: req.user.role,
-        metadata: { notes: extra.notes, reason: extra.reason }
+        metadata: point
+          ? { managementMode: 'point', action: point.action, garageId: parcel[point.side] }
+          : { notes: extra.notes, reason: extra.reason }
       }
     });
 
     await audit(tx, req, {
-      action: 'parcel.status_update',
+      action: point ? 'parcel.point.' + point.action : 'parcel.status_update',
       entityType: 'parcel',
       entityId: parcel.id,
       beforeData: { status: parcel.status },
@@ -686,8 +713,8 @@ async function changeParcelStatus(req, parcel, status, extra = {}) {
       senderId: req.user.id,
       senderName: req.user.fullName,
       type: status === 'delivered' ? 'delivery_confirmed' : 'parcel_status',
-      title: statusDescription(status),
-      body: `Votre colis ${updated.trackingNumber} : ${statusDescription(status)}.`,
+      title: point?.description ?? statusDescription(status),
+      body: `Votre colis ${updated.trackingNumber} : ${point?.description ?? statusDescription(status)}.`,
       data: { trackingNumber: updated.trackingNumber, status }
     });
 
@@ -705,9 +732,19 @@ async function changeParcelStatus(req, parcel, status, extra = {}) {
       });
     }
 
+    // L'inclusion Prisma précède l'écriture du reçu. Le renvoyer dès le dépôt.
+    if (point) updated.events.push(event);
     return { parcel: updated, event };
   });
 
+  if (result.pickupError) throw new ConflictError(result.pickupError);
+  if (point?.action === 'receive') {
+    try {
+      await deliverPinAutoSend(result.parcel, true);
+    } catch (error) {
+      (req.log ?? logger).warn({ error, parcelId: parcel.id }, 'Envoi du code de retrait indisponible');
+    }
+  }
   // Post-commit hooks — fire-and-forget. On ne bloque JAMAIS la réponse
   // métier sur ces side-effects : WhatsApp indisponible, partenaire down ou
   // parrain introuvable ne doivent pas faire échouer la livraison.
@@ -766,11 +803,11 @@ async function runPostStatusHooks({ parcel, previousStatus, newStatus }) {
   ]);
 }
 
-async function deliverPinAutoSend(parcel) {
+async function deliverPinAutoSend(parcel, atPoint = false) {
   if (!parcel?.id || !parcel?.receiverPhone) return;
-  const { code, phone } = await getOrCreateDeliveryCode(parcel.id, parcel.receiverPhone);
+  const { code, phone } = await getOrCreateDeliveryCode(parcel.id, parcel.receiverPhone, atPoint);
   if (!code || !phone) return;
-  const message = `PRO COLIS — code de remise de votre colis ${parcel.trackingNumber ?? ''} : ${code}. Communiquez-le au chauffeur à la livraison.`;
+  const message = `PRO COLIS — code de remise de votre colis ${parcel.trackingNumber ?? ''} : ${code}. Communiquez-le ${atPoint ? 'au guichet lors du retrait' : 'au chauffeur à la livraison'}.`;
   if (isBrevoConfigured()) {
     sendNotificationSms({ phone, message, tag: 'delivery_pin' }).catch(() => { });
   }
@@ -911,7 +948,7 @@ export const userStats = handle('users.stats', async (req, res) => {
     req.user.role === 'driver'
       ? { assignedDriverId: req.user.id, deletedAt: null }
       : req.user.role === 'admin'
-        ? { OR: [{ departureGarageId: req.user.garageId }, { arrivalGarageId: req.user.garageId }], deletedAt: null }
+        ? { ...staffScope(req.user), deletedAt: null }
         : { senderId: req.user.id, deletedAt: null };
 
   const [totalParcels, activeParcels, deliveredParcels, pendingBids, unreadNotifications, score] = await Promise.all([
@@ -990,7 +1027,7 @@ export const clientDebts = handle('client.debts', async (req, res) => {
 // ============================================================
 
 const PARCEL_TYPES = ['document', 'package', 'fragile', 'perishable', 'valuable'];
-const PAYMENT_METHODS = ['wave', 'freemMoney', 'orange_money', 'card', 'cash'];
+const PAYMENT_METHODS = [...legacyOnline, 'cash'];
 const PAYMENT_CHANNELS = ['cash', 'platform'];
 const CASH_COLLECTION_POINTS = ['sender_pickup', 'receiver_delivery'];
 const WITHDRAWAL_METHODS = ['wave', 'orange_money', 'freeMoney', 'freemMoney', 'bank', 'paydunya'];
@@ -1140,7 +1177,7 @@ function buildParcelData(user, body) {
     senderId: isDriver ? body.senderId || null : user.role === 'client' ? user.id : body.senderId || user.id,
     senderName: body.senderName || user.fullName,
     senderPhone: body.senderPhone || user.phone,
-    senderEmail: body.senderEmail || user.email,
+    senderEmail: staffRoles.includes(user.role) ? body.senderEmail : body.senderEmail || user.email,
     receiverName: body.receiverName,
     receiverPhone: body.receiverPhone,
     receiverEmail: body.receiverEmail,
@@ -1172,13 +1209,11 @@ function buildParcelData(user, body) {
     isInsured: Boolean(body.isInsured),
     isUrgent: Boolean(body.isUrgent),
     isFreeForBidding: isFree,
-    paymentMethod: body.paymentMethod,
-    paymentChannel: body.paymentChannel,
+    ...paymentFields(body),
     acceptedPaymentChannels: Array.isArray(body.acceptedPaymentChannels)
       ? body.acceptedPaymentChannels
       : undefined,
-    cashCollectionPoint: body.cashCollectionPoint,
-    paymentPhoneNumber: body.paymentPhoneNumber,
+
     notes: body.notes,
     createdBy: user.id
   });
@@ -1235,8 +1270,10 @@ export const createParcel = handle('parcel.create', async (req, res) => {
       await assertCanAcceptNewDelivery(tx, selected.id);
     }
 
+    const input = staffRoles.includes(req.user.role)
+      ? await prepareStaffParcel(tx, req.user, req.body) : req.body;
     const parcel = await tx.parcel.create({
-      data: buildParcelData(req.user, req.body),
+      data: buildParcelData(req.user, input),
       include: parcelInclude
     });
 
@@ -1300,7 +1337,10 @@ export const createParcel = handle('parcel.create', async (req, res) => {
     if (req.body.sourceDraftId) await tx.shipmentDraft.update({ where: { id: req.body.sourceDraftId }, data: { completedParcelId: parcel.id, completedAt: new Date() } });
     return { parcelId: parcel.id };
   }));
-  const result = await prisma.parcel.findFirst({ where: { id: saved.parcelId, createdBy: req.user.id, deletedAt: null }, include: parcelInclude });
+  const result = await prisma.parcel.findFirst({ where: {
+    id: saved.parcelId, createdBy: req.user.id, deletedAt: null,
+    ...(staffRoles.includes(req.user.role) ? staffScope(req.user) : {})
+  }, include: parcelInclude });
   if (!result) throw new NotFoundError('Ce colis a été supprimé ; aucune nouvelle publication n’a été effectuée');
 
   return ok(res, { 
@@ -1426,7 +1466,24 @@ export const updateParcel = handle('parcel.update', async (req, res) => {
     throw new ConflictError('Un paiement est deja engage sur ce colis');
   }
 
+  const staff = staffRoles.includes(req.user.role);
+  if (staff) {
+    requireWriter(req.user);
+    checkVersion(parcel, req.body.updatedAt);
+    // Le personnel corrige les données pratiques du colis. Le prix convenu,
+    // l'expéditeur, les garages et le règlement ne sont pas transférables.
+    const allowed = ['updatedAt', 'receiverName', 'receiverPhone', 'receiverAddress', 'description', 'weight', 'notes'];
+    if (Object.keys(req.body).some(key => !allowed.includes(key))) {
+      throw new ValidationError([], 'Champ non modifiable par le personnel.');
+    }
+    if (req.body.weight !== undefined && !(Number(req.body.weight) > 0)) throw new ValidationError([], 'Poids invalide.');
+  }
   const data = buildParcelUpdateData(req.body);
+  const editsPayment = ['paymentMethod', 'paymentChannel', 'cashCollectionPoint'].some(key => key in data);
+  if (editsPayment) {
+    requirePayer(parcel, req.user);
+    Object.assign(data, paymentFields(data, parcel));
+  }
   if (Object.keys(data).length === 0) {
     throw new ValidationError([{ path: 'body', message: 'Aucun champ modifiable fourni' }]);
   }
@@ -1451,6 +1508,14 @@ export const updateParcel = handle('parcel.update', async (req, res) => {
   }
 
   const result = await prisma.$transaction(async (tx) => {
+    // Empêcher une édition ouverte avant l'affectation d'écraser une
+    // décision prise ensuite dans la fiche de paiement.
+    const fresh = await lockParcel(tx, parcel.id);
+    if (!PARCEL_EDITABLE_STATUSES.includes(fresh.status) || fresh.assignedDriverId ||
+        fresh.updatedAt.getTime() !== parcel.updatedAt.getTime()) {
+      throw new ConflictError('Le colis a changé. Actualisez la fiche.');
+    }
+    if (staff || editsPayment) await requireOpen(tx, fresh);
     const updated = await tx.parcel.update({
       where: { id: parcel.id },
       data,
@@ -1461,7 +1526,7 @@ export const updateParcel = handle('parcel.update', async (req, res) => {
       data: {
         parcelId: parcel.id,
         status: updated.status,
-        description: 'Colis modifie par l\'expediteur',
+        description: staff ? 'Fiche corrigée par le personnel' : 'Colis modifié par l’expéditeur',
         userId: req.user.id,
         userName: req.user.fullName,
         userRole: req.user.role,
@@ -1599,29 +1664,32 @@ export const driverParcels = handle('driver.parcels', async (req, res) => {
   });
 });
 
-export const garageParcels = handle('garage.parcels', async (req, res) => {
-  const { page, limit, skip } = getPagination(req.query);
-  const where = cleanUndefined({
-    OR: [{ departureGarageId: req.user.garageId }, { arrivalGarageId: req.user.garageId }],
-    status: req.query.status,
-    deletedAt: null
+// Le catalogue de destinations ne contient ni coordonnées ni données
+// d'exploitation des autres garages.
+export const garageDestinations = handle('garage.destinations', async (req, res) => {
+  garageOf(req.user);
+  const garages = await prisma.garage.findMany({
+    where: { deletedAt: null, isActive: true }, select: { id: true, name: true, city: true },
+    orderBy: [{ city: 'asc' }, { name: 'asc' }]
   });
-  const [total, parcels] = await Promise.all([
-    prisma.parcel.count({ where }),
-    prisma.parcel.findMany({ where, include: parcelInclude, orderBy: { createdAt: 'desc' }, skip, take: limit })
-  ]);
-  return ok(res, { message: 'Colis zone', data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })) }, meta: paginationMeta({ page, limit, total }) });
+  return ok(res, { data: { garages } });
 });
 
-export const superAdminParcels = handle('super.parcels', async (req, res) => {
-  const { page, limit, skip } = getPagination(req.query);
-  const where = cleanUndefined({ status: req.query.status, deletedAt: null });
-  const [total, parcels] = await Promise.all([
+async function listStaffParcels(req, res) {
+  const { page, limit, skip, where, forQueue } = staffQuery(req.user, req.query);
+  const [total, parcels, counts] = await Promise.all([
     prisma.parcel.count({ where }),
-    prisma.parcel.findMany({ where, include: parcelInclude, orderBy: { createdAt: 'desc' }, skip, take: limit })
+    prisma.parcel.findMany({ where, include: parcelInclude, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip, take: limit }),
+    req.query.summary === '1' ? queueCounts(prisma, forQueue) : undefined
   ]);
-  return ok(res, { message: 'Colis', data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })) }, meta: paginationMeta({ page, limit, total }) });
-});
+  return ok(res, {
+    data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })), counts },
+    meta: paginationMeta({ page, limit, total })
+  });
+}
+
+export const garageParcels = handle('garage.parcels', listStaffParcels);
+export const superAdminParcels = handle('super.parcels', listStaffParcels);
 
 export const getParcelDetail = handle('parcel.detail', async (req, res) => {
   const parcel = await findReadableParcel(req.user, req.params.parcelId);
@@ -1671,6 +1739,14 @@ function cancellationMessage(outcome) {
 async function runParcelCancellation(req, res, parcel, reason) {
   // Le quote n'est jamais utilisé comme source de vérité : tout est recalculé ici.
   const result = await prisma.$transaction(async (tx) => {
+    if (staffRoles.includes(req.user.role)) {
+      requireWriter(req.user);
+      const fresh = await lockParcel(tx, parcel.id);
+      checkVersion(fresh, req.body?.updatedAt);
+      if (fresh.status === 'delivered' || fresh.paymentStatus === 'processing') {
+        throw new ConflictError('Livraison terminée ou règlement en cours de validation.');
+      }
+    }
     const current = await tx.parcel.findFirst({
       where: { ...parcelAccessWhere(req.user, parcel.id), deletedAt: null },
       include: parcelInclude
@@ -1883,7 +1959,10 @@ export const updateParcelStatus = handle('parcel.updateStatus', async (req, res)
     const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
     return runParcelCancellation(req, res, parcel, reason);
   }
-  const result = await changeParcelStatus(req, parcel, req.body.status, req.body);
+  if (req.body?.status !== 'confirmed') {
+    throw new ValidationError([], 'Le personnel peut affecter un chauffeur ou annuler la course.');
+  }
+  const result = await changeParcelStatus(req, parcel, 'confirmed', { driverId: req.body.driverId });
   return ok(res, { message: 'Statut mis a jour', data: { parcel: serializeParcel(result.parcel), event: serializeParcelEvent(result.event) } });
 });
 
@@ -2213,10 +2292,10 @@ export const getDriverProposals = handle('proposal.list', async (req, res) => {
 // ============================================================
 
 function generateDeliveryCode() {
-  return String(Math.floor(1000 + Math.random() * 9000));
+  return String(randomInt(1000, 10000));
 }
 
-async function getOrCreateDeliveryCode(parcelId, phone) {
+async function getOrCreateDeliveryCode(parcelId, phone, atPoint = false) {
   const type = `delivery:${parcelId}`;
   // Le SMS automatique et la route de livraison demandent le code au même
   // instant : sans verrou, le destinataire recevait deux codes différents.
@@ -2226,7 +2305,15 @@ async function getOrCreateDeliveryCode(parcelId, phone) {
       where: { type, isUsed: false },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }]
     });
-    if (existing) return { code: existing.codeHash, phone };
+    // Les anciens codes déjà envoyés au chauffeur conservent leur validité.
+    // Au guichet seul l'expéditeur peut renouveler un code épuisé ou expiré.
+    if (atPoint) {
+      const current = await tx.parcel.findUnique({ where: { id: parcelId }, select: { status: true } });
+      if (!current || ['cancelled', 'delivered'].includes(current.status)) throw new ConflictError('Ce colis est clôturé.');
+      if (existing && (existing.attempts >= 5 || existing.expiresAt <= new Date())) {
+        await tx.otpCode.updateMany({ where: { type, isUsed: false }, data: { isUsed: true } });
+      } else if (existing) return { code: existing.codeHash, phone };
+    } else if (existing) return { code: existing.codeHash, phone };
     const code = generateDeliveryCode();
     await tx.otpCode.create({
       data: { type, phone, codeHash: code, isUsed: false, expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) }
@@ -2237,7 +2324,8 @@ async function getOrCreateDeliveryCode(parcelId, phone) {
 
 export const clientDeliveryCode = handle('parcel.deliveryCode', async (req, res) => {
   const parcel = await findAccessibleParcel(req.user, req.params.parcelId);
-  const { code, phone } = await getOrCreateDeliveryCode(parcel.id, parcel.receiverPhone);
+  if (managedByPoint(parcel) && req.user.id !== parcel.senderId) throw new ForbiddenError();
+  const { code, phone } = await getOrCreateDeliveryCode(parcel.id, parcel.receiverPhone, managedByPoint(parcel));
   if (isBrevoConfigured() && phone) {
     sendOtpSms({ phone, code, purpose: 'livraison' }).catch(() => { });
   }
@@ -2266,7 +2354,8 @@ export const driverPickup = handle('driver.pickup', async (req, res) => {
     throw new ForbiddenError('Vous n\'êtes pas assigné à ce colis');
   }
   
-  const result = await changeParcelStatus(req, parcel, 'picked_up', req.body);
+  // Un code de collecte ne permet jamais de réaffecter la mission.
+  const result = await changeParcelStatus(req, parcel, 'picked_up', { ...req.body, driverId: undefined });
   return ok(res, { message: 'Colis ramasse', data: { parcel: serializeParcel(result.parcel), event: serializeParcelEvent(result.event) } });
 });
 
@@ -2325,6 +2414,11 @@ export const driverDeliver = handle('driver.deliver', async (req, res) => {
     locationLng = null
   } = req.body;
 
+  // Ne pas consommer un code de livraison si la collecte reste en attente.
+  if (!parcel.pickupDate && await directReservation(prisma, parcel, req.user.id)) {
+    throw new ConflictError('Confirmez d’abord la collecte auprès de l’expéditeur.');
+  }
+
   // Des colis en cours portent encore deux codes déjà envoyés : les deux valent.
   const activeCodes = { type: `delivery:${parcel.id}`, isUsed: false };
   const otpRows = await prisma.otpCode.findMany({ where: activeCodes });
@@ -2348,10 +2442,12 @@ export const driverDeliver = handle('driver.deliver', async (req, res) => {
       'Code de livraison incorrect'
     );
   }
-  await prisma.otpCode.updateMany({
+  // Deux confirmations simultanées ne doivent pas créditer deux gains.
+  const claimedOtp = await prisma.otpCode.updateMany({
     where: activeCodes,
     data: { isUsed: true }
   });
+  if (!claimedOtp.count) throw new ConflictError('La livraison est déjà en cours de confirmation.');
 
   // Les champs `signature` et `proofImage` du body sont des URLs
   // (upload préalable). `changeParcelStatus` écrit `signatureUrl` sur Parcel
@@ -2370,8 +2466,12 @@ export const driverDeliver = handle('driver.deliver', async (req, res) => {
       : 'Livraison confirmée par code OTP'
   });
 
-  const parcelPrice = Number(parcel.price || parcel.totalAmount || 0);
-  const isPaid = parcel.paymentStatus === 'completed';
+  // Le résultat de l'UPDATE tient compte d'un éventuel IPN arrivé pendant
+  // la remise. Les espèces ont déjà été remises directement au chauffeur.
+  const parcelPrice = parcelAmount(result.parcel);
+  const cash = channelOf(result.parcel) === 'cash';
+  const settled = result.parcel.paymentStatus === 'completed';
+  const isPaid = settled && !cash;
   let commission = 0;
   let driverEarning = 0;
 
@@ -2452,7 +2552,10 @@ export const driverDeliver = handle('driver.deliver', async (req, res) => {
 
     const notifBody = isPaid
       ? `+${points} pts · +${driverEarning} FCFA (colis ${parcel.trackingNumber}). Commission: ${commission} FCFA.`
-      : `+${points} pts (colis ${parcel.trackingNumber}). Paiement en attente — le gain sera crédité après confirmation.`;
+      : cash
+        ? `+${points} pts (colis ${parcel.trackingNumber}). ` + (settled ? 'Espèces validées.'
+          : result.parcel.paymentStatus === 'processing' ? 'Règlement en vérification.' : 'Déclarez les espèces uniquement après encaissement.')
+        : `+${points} pts (colis ${parcel.trackingNumber}). Votre gain sera crédité après confirmation PayDunya.`;
 
     await tx.notification.create({
       data: {
@@ -2465,7 +2568,7 @@ export const driverDeliver = handle('driver.deliver', async (req, res) => {
           points: points,
           earning: driverEarning,
           commission: commission,
-          paid: isPaid
+          paid: settled
         }
       }
     });
@@ -2488,10 +2591,10 @@ export const driverDeliver = handle('driver.deliver', async (req, res) => {
         `Chauffeur: ${driverEarning} FCFA crédités. Commission: ${commission} FCFA.`,
         { parcelId: parcel.id, driverEarning, commission }
       );
-    } else {
+    } else if (!settled && result.parcel.paymentStatus !== 'processing') {
       await notifyAdmins(tx, 'delivery_unpaid',
-        `Livraison non payée : ${parcel.trackingNumber}`,
-        `Colis livré mais paiement en attente (${parcelPrice} FCFA). Confirmer le paiement espèces.`,
+        `Livraison en attente de paiement · ${parcel.trackingNumber}`,
+        cash ? 'En attente de déclaration des espèces par le chauffeur.' : 'En attente de confirmation PayDunya.',
         { parcelId: parcel.id, amount: parcelPrice }
       );
     }
@@ -2500,9 +2603,9 @@ export const driverDeliver = handle('driver.deliver', async (req, res) => {
   return ok(res, {
     message: 'Livraison confirmée',
     data: {
-      parcel: serializeParcel(result.parcel),
+      parcel: serializeParcel(result.parcel, { redactPayment: true }),
       score: { credited: points },
-      wallet: isPaid ? { earning: driverEarning, commission } : { pending: true },
+      wallet: isPaid ? { earning: driverEarning, commission } : { pending: !settled },
       deliveryPoints: deliveryPoints
     }
   });
@@ -3594,6 +3697,11 @@ export const clientAcceptBid = handle('bid.clientAccept', async (req, res) => {
 // ============================================================
 
 export const initiatePayment = handle('payment.initiate', async (req, res) => {
+  // Les anciens liens ne doivent pas permettre de confirmer une seconde
+  // fois le transport en dehors du circuit espèces ou de PayDunya.
+  if (req.body.parcelId || (req.body.method && req.body.method !== 'cash')) {
+    throw new ValidationError([], 'Choisissez le mode sur la fiche du colis ou ouvrez PayDunya.');
+  }
   const payment = await prisma.payment.create({
     data: {
       userId: req.user.id,
@@ -3612,6 +3720,10 @@ export const initiatePayment = handle('payment.initiate', async (req, res) => {
 
 export const confirmPayment = handle('payment.confirm', async (req, res) => {
   const payment = await prisma.$transaction(async (tx) => {
+    const candidate = await tx.payment.findUnique({ where: { id: req.params.paymentId } });
+    if (candidate?.parcelId || candidate?.method === 'paydunya') {
+      throw new ConflictError('Utilisez la validation des espèces ou la confirmation PayDunya.');
+    }
     // Garde atomique : seul un paiement encore pending/processing peut être
     // confirmé, ce qui rend l'opération idempotente (double clic / rejeu rejeté
     // sans seconde écriture) et empêche de re-confirmer un paiement déjà traité.
@@ -3672,44 +3784,29 @@ export const paymentHistory = handle('payment.history', async (req, res) => {
 // ============================================================
 
 export const declareCashCollection = handle('payment.declareCash', async (req, res) => {
-  const parcel = await findAccessibleParcelForDriver(req.user, req.params.parcelId);
   const amount = Number(req.body.amount);
-  const collectionPoint = req.body.collectionPoint || parcel.cashCollectionPoint;
-
-  if (!Number.isFinite(amount) || amount <= 0) {
-    throw new ValidationError([{ path: 'amount', message: 'Le montant encaissé doit être supérieur à zéro' }]);
-  }
-  if (!['sender_pickup', 'receiver_delivery'].includes(collectionPoint)) {
-    throw new ValidationError([{ path: 'collectionPoint', message: 'Point d\'encaissement invalide' }]);
-  }
-
-  const resolvedChannel = parcel.paymentChannel || (parcel.paymentMethod === 'cash' ? 'cash' : null);
-  if (resolvedChannel !== 'cash') {
-    throw new ValidationError([{ path: 'parcelId', message: 'Ce colis n\'est pas réglé en espèces' }]);
-  }
-
-  const pickedUpStatuses = ['picked_up', 'in_transit', 'arrived', 'out_for_delivery', 'delivered'];
-  const milestoneReached = collectionPoint === 'sender_pickup'
-    ? Boolean(parcel.pickupDate) || pickedUpStatuses.includes(parcel.status)
-    : parcel.status === 'delivered';
-  if (!milestoneReached) {
-    throw new ValidationError([{ path: 'parcelId', message: 'Le jalon d\'encaissement de ce colis n\'est pas encore atteint' }]);
-  }
-
-  const current = await prisma.payment.findFirst({
-    where: { parcelId: parcel.id, method: 'cash', status: { in: ['processing', 'completed'] } },
-    include: cashPaymentInclude,
-    orderBy: { createdAt: 'desc' }
-  });
-  if (current?.status === 'completed') {
-    throw new ConflictError('Cet encaissement a déjà été validé');
-  }
-  if (current) {
-    return ok(res, { message: 'Encaissement déjà déclaré', data: { payment: serializePayment(current) } });
-  }
-
   const declaredAt = new Date();
   const result = await prisma.$transaction(async (tx) => {
+    const parcel = await lockParcel(tx, req.params.parcelId);
+    if (parcel.assignedDriverId !== req.user.id) throw new ForbiddenError('Mission non attribuée.');
+    if (channelOf(parcel) !== 'cash') throw new ConflictError('Le client a choisi PayDunya. Ne collectez pas d’espèces.');
+    const collectionPoint = parcel.cashCollectionPoint || 'receiver_delivery';
+    if (req.body.collectionPoint && req.body.collectionPoint !== collectionPoint) {
+      throw new ConflictError('Le point d’encaissement a changé. Actualisez la mission.');
+    }
+    if (!(amount > 0) || !Number.isFinite(amount) || amount !== parcelAmount(parcel)) {
+      throw new ValidationError([], 'Le montant doit correspondre au prix convenu.');
+    }
+    const pickedUp = parcel.pickupDate || ['picked_up', 'in_transit', 'arrived', 'out_for_delivery', 'delivered'].includes(parcel.status);
+    if (collectionPoint === 'sender_pickup' ? !pickedUp : parcel.status !== 'delivered') {
+      throw new ValidationError([], 'Le moment de l’encaissement n’est pas encore atteint.');
+    }
+    // Une reprise réseau du même chauffeur retrouve sa déclaration.
+    const current = await tx.payment.findFirst({
+      where: { parcelId: parcel.id, userId: req.user.id, method: 'cash', status: 'processing' }, include: cashPaymentInclude
+    });
+    if (current) return { payment: current, repeated: true };
+    await requireOpen(tx, parcel);
     const metadata = {
       channel: 'cash',
       cashCollectionPoint: collectionPoint,
@@ -3757,10 +3854,11 @@ export const declareCashCollection = handle('payment.declareCash', async (req, r
       `${req.user.fullName} a déclaré ${amount} FCFA pour le colis ${parcel.trackingNumber}.`,
       { paymentId: payment.id, parcelId: parcel.id, amount, collectionPoint }
     );
-    return payment;
+    return { payment, repeated: false };
   });
-
-  return ok(res, { status: 201, message: 'Encaissement déclaré', data: { payment: serializePayment(result) } });
+  return ok(res, { status: result.repeated ? 200 : 201,
+    message: result.repeated ? 'Encaissement déjà déclaré' : 'Encaissement déclaré',
+    data: { payment: serializePayment(result.payment) } });
 });
 
 export const driverCashDeclarations = handle('payment.driverCashDeclarations', async (req, res) => {
@@ -3795,7 +3893,11 @@ export const pendingCashDeclarations = handle('payment.pendingCashDeclarations',
   if (req.query.status && !CASH_PAYMENT_STATUSES.includes(req.query.status)) {
     throw new ValidationError([{ path: 'status', message: 'Statut de déclaration invalide' }]);
   }
-  const where = { method: 'cash', status: req.query.status || 'processing' };
+  const parcelId = req.query.parcelId;
+  if (parcelId !== undefined && (typeof parcelId !== 'string' || !UUID_PATTERN.test(parcelId))) {
+    throw new ValidationError([{ path: 'query.parcelId', message: 'Identifiant de colis invalide' }]);
+  }
+  const where = { method: 'cash', status: req.query.status || 'processing', parcelId };
   const [total, payments] = await Promise.all([
     prisma.payment.count({ where }),
     prisma.payment.findMany({
@@ -3815,6 +3917,13 @@ export const pendingCashDeclarations = handle('payment.pendingCashDeclarations',
 
 export const validateCashDeclaration = handle('payment.validateCashDeclaration', async (req, res) => {
   const result = await prisma.$transaction(async (tx) => {
+    const link = await tx.payment.findUnique({ where: { id: req.params.paymentId }, select: { parcelId: true } });
+    if (link?.parcelId) {
+      const parcel = await lockParcel(tx, link.parcelId);
+      if (parcel.paymentStatus !== 'processing' || channelOf(parcel) !== 'cash' || parcel.status === 'cancelled') {
+        throw new ConflictError('Cette déclaration ne correspond plus au règlement du colis.');
+      }
+    }
     const payment = await tx.payment.findFirst({
       where: { id: req.params.paymentId, method: 'cash' },
       include: cashPaymentInclude
@@ -3836,7 +3945,7 @@ export const validateCashDeclaration = handle('payment.validateCashDeclaration',
     if (claimed.count !== 1) throw new ConflictError('Cette déclaration vient d\'être traitée');
 
     if (payment.parcelId) {
-      await tx.parcel.update({
+      const paid = await tx.parcel.update({
         where: { id: payment.parcelId },
         data: {
           paymentStatus: 'completed',
@@ -3845,6 +3954,7 @@ export const validateCashDeclaration = handle('payment.validateCashDeclaration',
           cashCollectedAt: payment.parcel?.cashCollectedAt || payment.createdAt
         }
       });
+      await recordCashCommission(tx, paid);
     }
     await audit(tx, req, {
       action: 'payment.cash.validate',
@@ -3878,6 +3988,13 @@ export const rejectCashDeclaration = handle('payment.rejectCashDeclaration', asy
   }
 
   const result = await prisma.$transaction(async (tx) => {
+    const link = await tx.payment.findUnique({ where: { id: req.params.paymentId }, select: { parcelId: true } });
+    if (link?.parcelId) {
+      const parcel = await lockParcel(tx, link.parcelId);
+      if (parcel.paymentStatus !== 'processing' || channelOf(parcel) !== 'cash' || parcel.status === 'cancelled') {
+        throw new ConflictError('Cette déclaration ne correspond plus au règlement du colis.');
+      }
+    }
     const payment = await tx.payment.findFirst({
       where: { id: req.params.paymentId, method: 'cash' },
       include: cashPaymentInclude
@@ -3940,31 +4057,32 @@ export const rejectCashDeclaration = handle('payment.rejectCashDeclaration', asy
 });
 
 export const setParcelPaymentChannel = handle('parcel.setPaymentChannel', async (req, res) => {
-  const parcel = await findAccessibleParcel(req.user, req.params.parcelId);
   const channel = req.body.paymentChannel;
-  const collectionPoint = req.body.cashCollectionPoint;
-  if (!['cash', 'platform'].includes(channel)) {
-    throw new ValidationError([{ path: 'paymentChannel', message: 'Canal de paiement invalide' }]);
-  }
-  if (channel === 'cash' && !['sender_pickup', 'receiver_delivery'].includes(collectionPoint)) {
-    throw new ValidationError([{ path: 'cashCollectionPoint', message: 'Point d\'encaissement obligatoire pour un paiement espèces' }]);
-  }
-  if (parcel.paymentStatus === 'completed') {
-    throw new ConflictError('Le canal d\'un colis déjà payé ne peut plus être modifié');
-  }
+  if (!PAYMENT_CHANNELS.includes(channel)) throw new ValidationError([], 'Choisissez PayDunya ou les espèces.');
 
   const updated = await prisma.$transaction(async (tx) => {
+    const parcel = await lockParcel(tx, req.params.parcelId);
+    requirePayer(parcel, req.user);
+    await requireOpen(tx, parcel);
+    const fields = paymentFields({ paymentChannel: channel, cashCollectionPoint: req.body.cashCollectionPoint }, parcel);
+    const collectionPoint = fields.cashCollectionPoint;
     const value = await tx.parcel.update({
       where: { id: parcel.id },
-      data: {
-        paymentChannel: channel,
-        paymentMethod: channel === 'cash'
-          ? 'cash'
-          : parcel.paymentMethod === 'cash' ? null : parcel.paymentMethod,
-        cashCollectionPoint: channel === 'cash' ? collectionPoint : null
-      },
+      data: { ...fields, paymentStatus: 'pending', cashCollectedAmount: null, cashCollectedAt: null },
       include: parcelInclude
     });
+    // Après livraison, prévenir aussi le chauffeur qui n'a plus cette mission
+    // dans la liste active. Le choix seul ne vaut jamais preuve de paiement.
+    if (parcel.assignedDriverId && (channelOf(parcel) !== channel || parcel.cashCollectionPoint !== collectionPoint)) {
+      await tx.notification.create({ data: {
+        userId: parcel.assignedDriverId, parcelId: parcel.id, type: 'parcel_payment_changed',
+        title: 'Mode de paiement modifié',
+        body: 'Colis ' + parcel.trackingNumber + ' · ' + (channel === 'platform'
+          ? 'PayDunya choisi. Ne collectez pas d’espèces.'
+          : collectionPoint === 'sender_pickup' ? 'Espèces au ramassage.' : 'Espèces à la livraison. Déclarez le montant reçu.'),
+        data: { parcelId: parcel.id, paymentChannel: channel, cashCollectionPoint: collectionPoint, delivered: parcel.status === 'delivered' }
+      } });
+    }
     await audit(tx, req, {
       action: 'parcel.paymentChannel.update',
       entityType: 'parcel',
@@ -3991,7 +4109,7 @@ export const confirmCashPayment = handle('payment.confirmCash', async (req, res)
     throw new ValidationError([{ path: 'parcelId', message: 'Ce colis est déjà payé' }]);
   }
 
-  const parcelPrice = Number(parcel.price || parcel.totalAmount || 0);
+  const parcelPrice = parcelAmount(parcel);
   const isDelivered = parcel.status === 'delivered';
   const driverId = parcel.assignedDriverId;
   const shouldCreditDriver = isDelivered && !!driverId && parcelPrice > 0;
@@ -4001,6 +4119,11 @@ export const confirmCashPayment = handle('payment.confirmCash', async (req, res)
   // la création éventuelle de dette restent atomiques. Si le plafond de dette
   // est dépassé, aucune écriture (paiement, crédit, dette) n'est persistée.
   await prisma.$transaction(async (tx) => {
+    const fresh = await lockParcel(tx, parcelId);
+    await requireOpen(tx, fresh);
+    if (channelOf(fresh) !== 'cash' || fresh.updatedAt.getTime() !== parcel.updatedAt.getTime()) {
+      throw new ConflictError('Actualisez la fiche et vérifiez le mode de règlement.');
+    }
     await tx.parcel.update({ where: { id: parcelId }, data: { paymentStatus: 'completed' } });
     await tx.payment.create({
       data: {
@@ -5750,23 +5873,25 @@ export const availableCoupons = handle('coupons.available', async (_req, res) =>
 // ============================================================
 
 export const searchParcels = handle('search.parcels', async (req, res) => {
-  const where = {
-    deletedAt: null,
-    ...(req.query.status ? { status: req.query.status } : {}),
-    ...(req.query.q
-      ? {
-        OR: [
-          { trackingNumber: { contains: req.query.q, mode: 'insensitive' } },
-          { receiverName: { contains: req.query.q, mode: 'insensitive' } },
-          { senderName: { contains: req.query.q, mode: 'insensitive' } }
-        ]
-      }
-      : {})
-  };
-  if (req.user.role === 'client') where.senderId = req.user.id;
-  if (req.user.role === 'driver') where.driverId = req.user.id;
+  if (staffRoles.includes(req.user.role)) {
+    // Conserver la limite historique des clients mobiles.
+    const { where, skip, limit } = staffQuery(req.user, { limit: 50, ...req.query });
+    const parcels = await prisma.parcel.findMany({ where, skip, take: limit, include: parcelInclude,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }] });
+    return ok(res, { data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })) } });
+  }
+  if (!['client', 'driver'].includes(req.user.role)) throw new ForbiddenError();
+  const driver = req.user.role === 'driver';
+  const q = String(req.query.q ?? '').trim();
+  const where = cleanUndefined({
+    deletedAt: null, status: req.query.status,
+    ...(driver ? { assignedDriverId: req.user.id } : { senderId: req.user.id }),
+    OR: q ? ['trackingNumber', 'receiverName', 'senderName'].map(field => ({
+      [field]: { contains: q, mode: 'insensitive' }
+    })) : undefined
+  });
   const parcels = await prisma.parcel.findMany({ where, include: parcelInclude, orderBy: { createdAt: 'desc' }, take: 50 });
-  return ok(res, { message: 'Recherche colis', data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })) } });
+  return ok(res, { data: { parcels: parcels.map(p => serializeParcel(p, { redactPayment: driver, viewer: req.user })) } });
 });
 
 export const vehicleTypes = handle('vehicles.types', async (_req, res) =>
@@ -5922,69 +6047,6 @@ export const activeTrackingParcels = handle('driver.trackingParcels', async (req
 });
 
 // ============================================================
-// IDENTITY - Vérification d'identité
-// ============================================================
-
-export const createIdentityVerification = handle('identity.verify', async (req, res) => {
-  const identity = await prisma.identityVerification.create({ data: { userId: req.user.id, documentType: req.body.documentType } });
-  return ok(res, { status: 201, message: 'Verification identite creee', data: { identity } });
-});
-
-export const identityUpload = handle('identity.upload', async (req, res) => {
-  const url = req.body.url || null;
-  const documentType = req.body.documentType;
-  const side = req.body.side === 'back' ? 'documentBackUrl' : 'documentFrontUrl';
-
-  if (!documentType) {
-    throw new ValidationError([{ path: 'body.documentType', message: 'Type de document requis' }]);
-  }
-
-  let identity;
-
-  if (documentType === 'vehicle_photo') {
-    identity = await prisma.identityVerification.create({
-      data: { userId: req.user.id, documentType, [side]: url }
-    });
-  } else {
-    const existing = await prisma.identityVerification.findFirst({
-      where: { userId: req.user.id, documentType },
-      orderBy: { createdAt: 'desc' }
-    });
-
-    identity = existing
-      ? await prisma.identityVerification.update({
-        where: { id: existing.id },
-        data: { [side]: url, status: 'pending', rejectionReason: null }
-      })
-      : await prisma.identityVerification.create({
-        data: { userId: req.user.id, documentType, [side]: url }
-      });
-  }
-
-  return ok(res, { message: 'Document identite enregistre', data: { url, identity } });
-});
-
-export const identityStatus = handle('identity.status', async (req, res) => {
-  const documents = await prisma.identityVerification.findMany({
-    where: { userId: req.user.id },
-    orderBy: { createdAt: 'desc' }
-  });
-
-  const identity = documents[0] || null;
-
-  let status = 'pending';
-  if (documents.length) {
-    if (documents.some((doc) => doc.status === 'rejected')) {
-      status = 'rejected';
-    } else if (documents.every((doc) => doc.status === 'approved')) {
-      status = 'approved';
-    }
-  }
-
-  return ok(res, { message: 'Statut identite', data: { status, identity, documents } });
-});
-
-// ============================================================
 // ADVERTISEMENTS - Annonces
 // ============================================================
 
@@ -6067,7 +6129,7 @@ export const listAdvertisements = handle('advertisements.list', async (req, res)
       const itinerary = ad.metadata?.itinerary;
       if (!itinerary || (serviceType && itinerary.serviceType !== serviceType) ||
           (lineNumber && !matchesTransport(ad, lineNumber))) return [];
-      if (new Date(itinerary.stops.at(-1).scheduledAt).getTime() <= Date.now()) return [];
+      if (!itinerary.stops.some((_, i) => pickupDeadline(ad, i) > Date.now())) return [];
       let segment = null;
       if (routeSearch) {
         try { segment = assertSegmentCapacity(ad, { departureZoneId: pickupZoneId, arrivalZoneId: dropoffZoneId, weight }, ad.offers.filter(o => o.status === 'accepted')); }
@@ -6081,16 +6143,22 @@ export const listAdvertisements = handle('advertisements.list', async (req, res)
     prisma.advertisement.count({ where }),
     prisma.advertisement.findMany({ where, include: { ...advertisementLocationInclude, driver: { include: { garage: true } }, offers: true }, orderBy: { createdAt: 'desc' }, skip, take: limit })
   ]);
-  return ok(res, { message: 'Annonces', data: { advertisements: advertisements.map(a => serializeAdvertisement(a, { viewer: req.user })) }, meta: paginationMeta({ page, limit, total }) });
+  return ok(res, { message: 'Annonces', data: { advertisements: advertisements.map(ad => serializeAdvertisement(ad, { viewer: req.user })) }, meta: paginationMeta({ page, limit, total }) });
 });
 
 export const myAdvertisements = handle('advertisements.my', async (req, res) => {
   const advertisements = await prisma.advertisement.findMany({ where: { driverId: req.user.id }, include: { ...advertisementLocationInclude, driver: true, offers: { include: { client: true, parcel: { include: { media: true } } } } }, orderBy: { createdAt: 'desc' } });
-  return ok(res, { message: 'Mes annonces', data: { advertisements: advertisements.map(a => serializeAdvertisement(a, { viewer: req.user })) } });
+  return ok(res, { message: 'Mes annonces', data: { advertisements: advertisements.map(ad => serializeAdvertisement(ad, { viewer: req.user })) } });
+});
+
+export const departureDriverOptions = handle('advertisements.drivers', async (req, res) => {
+  const drivers = await departureDrivers(prisma, req.user, req.query, env.REQUIRE_DRIVER_VERIFICATION);
+  return ok(res, { message: 'Chauffeurs disponibles', data: { drivers } });
 });
 
 export const createAdvertisement = handle('advertisements.create', async (req, res) => {
-  await assertDriverVerified(req);
+  const delegated = staffRoles.includes(req.user.role);
+  if (!delegated) await assertDriverVerified(req);
   assertAdvertisementRoute(req.body);
   // Référence optionnelle au catalogue DDD / AFTU : seule la clé étrangère est validée,
   // les arrêts précis viennent de l'itinéraire fourni par le chauffeur (qui peut adapter).
@@ -6100,14 +6168,17 @@ export const createAdvertisement = handle('advertisements.create', async (req, r
     if (!line) throw new NotFoundError('Ligne de transport introuvable');
     transitLineId = line.id;
   }
-  const transport = req.body.itinerary ? await registeredTransport(req.user.id, req.body.vehicleId) : null;
-  const itinerary = req.body.itinerary === undefined ? null : await normalizeItinerary(req.body.itinerary ? { ...req.body.itinerary, serviceType: transport.serviceType } : null, req.body, prisma);
-
   const advertisement = await prisma.$transaction(async (tx) => {
+    // Le bénéficiaire possède le trajet, ses modèles et les offres futures.
+    // L'identité de l'agent reste sur la requête pour le journal d'audit.
+    const owner = delegated ? await delegatedDriver(tx, req.user, req.body, env.REQUIRE_DRIVER_VERIFICATION) : req.user;
+    const transport = req.body.itinerary ? await registeredTransport(owner.id, req.body.vehicleId, tx) : null;
+    const itinerary = req.body.itinerary === undefined ? null : await normalizeItinerary(
+      req.body.itinerary ? { ...req.body.itinerary, serviceType: transport.serviceType } : null, req.body, tx);
     const created = await tx.advertisement.create({
       data: {
-        driverId: req.user.id,
-        departureGarageId: req.body.departureGarageId || null,
+        driverId: owner.id,
+        departureGarageId: delegated ? owner.garageId : req.body.departureGarageId || null,
         arrivalGarageId: req.body.arrivalGarageId || null,
         departureZoneId: req.body.departureZoneId || null,
         arrivalZoneId: req.body.arrivalZoneId || null,
@@ -6124,6 +6195,12 @@ export const createAdvertisement = handle('advertisements.create', async (req, r
       include: { ...advertisementLocationInclude, driver: true, offers: true }
     });
 
+    if (delegated) {
+      await notify(tx, { userId: owner.id, senderId: req.user.id, senderName: req.user.fullName,
+        type: 'advertisement', title: 'Départ publié en votre nom',
+        body: itinerary.stops[0].name + ' → ' + itinerary.stops.at(-1).name,
+        data: { advertisementId: created.id } });
+    }
     await rememberRoute(tx, created);
     await notifyRouteAlerts(tx, created);
 
@@ -6132,6 +6209,7 @@ export const createAdvertisement = handle('advertisements.create', async (req, r
       entityType: 'advertisement',
       entityId: created.id,
       afterData: {
+        driverId: owner.id, delegated,
         status: created.status,
         departureAt: created.departureAt ? created.departureAt.toISOString() : null,
         proposedPrice: created.proposedPrice ? String(created.proposedPrice) : null
@@ -6211,6 +6289,8 @@ export const updateAdvertisement = handle('advertisements.update', async (req, r
 
   const updated = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM advertisements WHERE id = ${advertisement.id}::uuid FOR UPDATE`;
+    const current = await tx.advertisement.findUnique({ where: { id: advertisement.id }, select: { metadata: true } });
+    if (current.metadata?.pickupWindow) throw new ConflictError('Collecte déjà démarrée, le trajet ne peut plus changer.');
     if (await tx.advertisementOffer.count({ where: { advertisementId: advertisement.id, status: 'accepted' } })) throw new ConflictError('Une offre vient d’être acceptée : le trajet ne peut plus changer');
     if (await tx.journeyLive.count({ where: { advertisementId: advertisement.id } })) throw new ConflictError('Arrêtez le suivi GPS avant de modifier ce départ');
     const result = await tx.advertisement.update({
@@ -6365,97 +6445,115 @@ export const closeAdvertisement = handle('advertisements.close', async (req, res
   return ok(res, { message: 'Annonce fermee', data: { advertisement: serializeAdvertisement(closed, { viewer: req.user }) } });
 });
 
-export const createAdvertisementOffer = handle('advertisements.offerCreate', async (req, res) => {
-  const ad = await prisma.advertisement.findUnique({ where: { id: req.params.advertisementId } });
-  if (!ad) throw new NotFoundError('Annonce introuvable');
-  if (ad.status !== 'open') {
-    throw new ConflictError('Cette annonce n\'accepte plus d\'offres');
-  }
-  if (ad.driverId === req.user.id) {
-    throw new ForbiddenError('Impossible de faire une offre sur sa propre annonce');
-  }
-  if (!ad.metadata?.itinerary && ad.departureAt && new Date(ad.departureAt).getTime() <= Date.now()) {
-    throw new ConflictError('Le depart de cette annonce est deja passe');
-  }
+export const senderPickupPin = handle('advertisements.pickupPin', async (req, res) => {
+  const { advertisementId, offerId } = req.params;
+  const proof = await prisma.$transaction(tx => issuePickupPin(tx, req.user.id, advertisementId, offerId));
+  res.set('Cache-Control', 'no-store');
+  return ok(res, { message: 'PIN de collecte', data: proof });
+});
 
-  const price = positiveDecimal(req.body.price, 'price');
-  if (price === null || Number(price) <= 0) {
-    throw new ValidationError([{ path: 'price', message: 'Prix superieur a zero requis' }]);
-  }
-
-  const parcelId = req.body.parcelId || null;
-  if (ad.metadata?.itinerary && !parcelId) throw new ValidationError([{ path: 'parcelId', message: 'Choisissez un colis pour réserver les arrêts' }]);
-  if (parcelId) {
-    const parcel = await prisma.parcel.findFirst({
-      where: { id: parcelId, senderId: req.user.id, deletedAt: null },
-      select: { id: true, status: true, assignedDriverId: true, departureZoneId: true, arrivalZoneId: true, weight: true }
-    });
-    if (!parcel) throw new NotFoundError('Colis introuvable');
-    if (parcel.assignedDriverId) throw new ConflictError('Ce colis est deja assigne a un chauffeur');
-    if (!PARCEL_OFFERABLE_STATUSES.includes(parcel.status)) {
-      throw new ConflictError('Ce colis n\'est plus disponible pour une offre de trajet');
+// handle assure le try/catch, la journalisation avec contexte et la réponse HTTP.
+// Même verrou que l'acceptation : une fois le départ validé, plus aucune
+// réservation possible à l'arrêt précédent, y compris depuis un écran périmé.
+export const setPickupWindow = handle('advertisements.pickupWindow', async (req, res) => {
+  const id = req.params.advertisementId;
+  await assertDriverVerified(req);
+  const pickupWindow = await prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM advertisements WHERE id = ${id}::uuid FOR UPDATE`;
+    const ad = await tx.advertisement.findUnique({ where: { id } });
+    if (!ad) throw new NotFoundError('Trajet introuvable');
+    if (ad.driverId !== req.user.id) throw new ForbiddenError('Ce voyage appartient à un autre chauffeur.');
+    if (req.body.action === 'open') {
+      await registeredTransport(req.user.id, ad.metadata?.transport?.vehicleId, tx);
     }
-
-    segmentFor(ad, parcel);
-    const duplicate = await prisma.advertisementOffer.findFirst({
-      where: {
-        advertisementId: ad.id,
-        clientId: req.user.id,
-        parcelId,
-        status: { in: ADVERTISEMENT_LIVE_OFFER_STATUSES }
-      },
-      select: { id: true }
-    });
-    if (duplicate) {
-      throw new ConflictError('Une offre est deja en cours pour ce colis sur cette annonce');
-    }
-  }
-
-  // Phase 1 — Affectation d'arrêts sur ligne (navette). Nullable : préservé pour
-  // les annonces libres sans transitLineId.
-  const transitLineStops = ad.transitLineId
-    ? await prisma.transitLineStop.findMany({
-        where: { transitLineId: ad.transitLineId },
-        select: { order: true }
-      })
-    : [];
-  const stopAssignment = validateOfferStops(ad, req.body, { transitLineStops });
-
-  const offer = await prisma.$transaction(async (tx) => {
-    const created = await tx.advertisementOffer.create({
-      data: {
-        advertisementId: ad.id,
-        clientId: req.user.id,
-        parcelId,
-        price,
-        message: req.body.message,
-        boardingStopOrder: stopAssignment.boardingStopOrder,
-        dropOffStopOrder: stopAssignment.dropOffStopOrder,
-        lastOfferBy: 'client'
-      },
-      include: { client: true, parcel: { include: { media: true } } }
-    });
-    await notify(tx, {
-      userId: ad.driverId,
-      senderId: req.user.id,
-      senderName: req.user.fullName,
-      type: 'ad_offer',
-      title: 'Nouvelle offre client',
-      body: `${req.user.fullName} propose ${created.price} FCFA pour votre annonce.`,
-      data: { advertisementId: ad.id, offerId: created.id, price: Number(created.price) },
-      priority: 'high'
-    });
-    return created;
+    const window = nextPickupWindow(ad, req.body);
+    await tx.advertisement.update({ where: { id }, data: { metadata: { ...ad.metadata, pickupWindow: window } } });
+    await audit(tx, req, { action: 'advertisement.pickup.' + req.body.action, entityType: 'advertisement',
+      entityId: id, afterData: window });
+    return window;
   });
-  return ok(res, { status: 201, message: 'Offre envoyee', data: { offer: serializeAdvertisementOffer(offer, { viewer: req.user }) } });
+  return ok(res, { message: 'Arrêt actualisé', data: { pickupWindow } });
+});
+
+export const createAdvertisementOffer = handle('advertisements.offerCreate', async (req, res) => {
+  const advertisementId = req.params.advertisementId;
+  const { requestId, ...body } = req.body;
+  const price = positiveDecimal(body.price, 'price');
+  if (!(Number(price) > 0) || Number(price) >= 1e10) throw new ValidationError([], 'Prix positif requis.');
+  if (body.newParcel && (body.parcelId || !requestId)) throw new ValidationError([], 'Demande de colis invalide.');
+
+  // Une seule transaction crée le colis, son événement et sa proposition.
+  // Une coupure réseau ou un arrêt fermé ne doit ni dupliquer ni laisser de colis orphelin.
+  const saved = await prisma.$transaction(tx => once(tx, req.user.id, 'trip.offer', requestId, { advertisementId, body }, async () => {
+    await tx.$queryRaw`SELECT id FROM advertisements WHERE id = ${advertisementId}::uuid FOR UPDATE`;
+    const ad = await tx.advertisement.findUnique({ where: { id: advertisementId } });
+    if (!ad) throw new NotFoundError('Annonce introuvable');
+    if (ad.status !== 'open') throw new ConflictError('Cette annonce n’accepte plus d’offres');
+    if (ad.driverId === req.user.id) throw new ForbiddenError('Impossible de faire une offre sur sa propre annonce');
+    if (!ad.metadata?.itinerary && ad.departureAt && ad.departureAt.getTime() <= Date.now()) {
+      throw new ConflictError('Le départ de cette annonce est déjà passé');
+    }
+
+    let parcel = null;
+    if (body.newParcel) {
+      if (!supportsPickup(ad)) throw new ConflictError('La saisie express est indisponible sur ce trajet.');
+      const fields = parseExpressParcel(body.newParcel);
+      await assertClientCanCreateParcel(tx, req.user.id);
+      parcel = await tx.parcel.create({ data: {
+        ...buildParcelData(req.user, { ...fields, proposedPrice: price }), departureGarageId: null
+      } });
+      await tx.parcelEvent.create({ data: { parcelId: parcel.id, status: parcel.status, userId: req.user.id,
+        userName: req.user.fullName, userRole: req.user.role, description: 'Demande de remise directe au chauffeur',
+        metadata: { advertisementId } } });
+      await audit(tx, req, { action: 'parcel.create', entityType: 'parcel', entityId: parcel.id,
+        afterData: { status: parcel.status, trackingNumber: parcel.trackingNumber, advertisementId } });
+    } else if (body.parcelId) {
+      parcel = await lockParcel(tx, body.parcelId);
+      if (parcel.senderId !== req.user.id) throw new NotFoundError('Colis introuvable');
+      if (parcel.assignedDriverId || !PARCEL_OFFERABLE_STATUSES.includes(parcel.status)) {
+        throw new ConflictError('Ce colis n’est plus disponible pour une offre de trajet.');
+      }
+      const duplicate = await tx.advertisementOffer.findFirst({ where: {
+        advertisementId, clientId: req.user.id, parcelId: parcel.id, status: { in: ADVERTISEMENT_LIVE_OFFER_STATUSES }
+      }, select: { id: true } });
+      if (duplicate) throw new ConflictError('Une offre est déjà en cours pour ce colis sur cette annonce.');
+    } else if (ad.metadata?.itinerary) {
+      throw new ValidationError([{ path: 'parcelId', message: 'Choisissez un colis pour réserver les arrêts' }]);
+    }
+
+    const reservations = ad.metadata?.itinerary ? await tx.advertisementOffer.findMany({
+      where: { advertisementId, status: 'accepted' }, include: { parcel: true }
+    }) : [];
+    const segment = parcel && assertSegmentCapacity(ad, parcel, reservations);
+    const stops = ad.transitLineId ? await tx.transitLineStop.findMany({
+      where: { transitLineId: ad.transitLineId }, select: { order: true, zoneId: true }
+    }) : [];
+    const assignment = assignSegmentStops(ad, body, segment, stops);
+    const created = await tx.advertisementOffer.create({ data: {
+      advertisementId, clientId: req.user.id, parcelId: parcel?.id ?? null, price, message: body.message,
+      ...assignment, lastOfferBy: 'client'
+    } });
+    await notify(tx, {
+      userId: ad.driverId, senderId: req.user.id, senderName: req.user.fullName, type: 'ad_offer',
+      title: segment ? `Collecte à ${segment.pickup.name} → ${segment.dropoff.name}` : 'Nouvelle offre client',
+      body: `${req.user.fullName} propose ${created.price} FCFA pour votre annonce.`,
+      data: { advertisementId, offerId: created.id, price: Number(created.price) }, priority: 'high'
+    });
+    return { offerId: created.id };
+  }));
+  const offer = await prisma.advertisementOffer.findUnique({
+    where: { id: saved.offerId }, include: { advertisement: true, client: true, parcel: { include: { media: true } } }
+  });
+  if (!offer) throw new NotFoundError('Offre introuvable');
+  return ok(res, { status: 201, message: 'Offre envoyée', data: { offer: serializeAdvertisementOffer(offer, { viewer: req.user }) } });
 });
 
 export const advertisementOffers = handle('advertisements.offers', async (req, res) => {
   const advertisement = await prisma.advertisement.findUnique({ where: { id: req.params.advertisementId } });
   if (!advertisement) throw new NotFoundError('Annonce introuvable');
   if (req.user.role !== 'super_admin' && advertisement.driverId !== req.user.id) throw new ForbiddenError('Annonce non autorisee');
-  const offers = await prisma.advertisementOffer.findMany({ where: { advertisementId: advertisement.id }, include: { advertisement: true, client: true, parcel: true }, orderBy: { createdAt: 'desc' } });
-  return ok(res, { message: 'Offres annonce', data: { offers: offers.map(o => serializeAdvertisementOffer(o, { viewer: req.user })) } });
+  const offers = await prisma.advertisementOffer.findMany({ where: { advertisementId: advertisement.id }, include: { client: true, parcel: true }, orderBy: { createdAt: 'desc' } });
+  return ok(res, { message: 'Offres annonce', data: { offers: offers.map(offer => serializeAdvertisementOffer({ ...offer, advertisement }, { viewer: req.user })) } });
 });
 
 // OPS-4 — Dashboard pilote 14 jours agrégeant les flux Phase 1-6.
@@ -6744,35 +6842,36 @@ function serializeDispute(ticket, events = []) {
   };
 }
 
-export const listMyDisputes = handle('disputes.listMine', async (req, res) => {
-  const tickets = await prisma.supportTicket.findMany({
-    where: {
-      requesterId: req.user.id,
-      category: { startsWith: DISPUTE_CATEGORY_PREFIX }
-    },
-    orderBy: { createdAt: 'desc' },
-    take: 100
-  });
-  const disputes = tickets.map((t) => serializeDispute(t));
-  return ok(res, { message: 'Litiges', data: { disputes } });
-});
+// Les anciens tickets conservent le lien avec leur colis dans le premier
+// événement. Ne jamais le déduire du sujet, que le déclarant peut modifier.
+function bindDispute(ticket, creation) {
+  const link = creation?.afterData;
+  return {
+    ...ticket,
+    parcelId: typeof link?.parcelId === 'string' ? link.parcelId : null,
+    parcelTrackingNumber: typeof link?.parcelTrackingNumber === 'string' ? link.parcelTrackingNumber : null
+  };
+}
 
-export const getDispute = handle('disputes.get', async (req, res) => {
+async function readableDispute(req) {
+  // Les commentaires retournent aussi le fil complet. Appliquer la même
+  // restriction que pour la consultation avant la moindre écriture.
+  const staff = ['super_admin', 'support', 'support_technique'].includes(req.user.role);
   const ticket = await prisma.supportTicket.findFirst({
     where: {
       id: req.params.disputeId,
       category: { startsWith: DISPUTE_CATEGORY_PREFIX },
-      // Lecture limitée au propriétaire ou aux rôles support/admin.
-      OR: [
-        { requesterId: req.user.id },
-        ...(['super_admin', 'support', 'support_technique'].includes(req.user.role) ? [{}] : [])
-      ]
+      ...(!staff ? { requesterId: req.user.id } : {})
     }
   });
   if (!ticket) throw new NotFoundError('Litige introuvable');
+  return ticket;
+}
+
+async function disputeThread(ticket) {
   const events = await prisma.auditLog.findMany({
     where: { entityType: 'dispute', entityId: ticket.id },
-    orderBy: { createdAt: 'asc' },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     take: 200
   });
   const serialized = events.map((e) => ({
@@ -6782,7 +6881,33 @@ export const getDispute = handle('disputes.get', async (req, res) => {
     message: typeof e.afterData?.message === 'string' ? e.afterData.message : null,
     occurredAt: e.createdAt?.toISOString() ?? null
   }));
-  return ok(res, { message: 'Litige', data: { dispute: serializeDispute(ticket, serialized) } });
+  return serializeDispute(bindDispute(ticket, events.find(e => e.action === 'dispute.created')), serialized);
+}
+
+// handle intercepte les erreurs, journalise le contexte de la requête et
+// renvoie le format d'erreur commun à Flutter et au navigateur.
+export const listMyDisputes = handle('disputes.listMine', async (req, res) => {
+  const tickets = await prisma.supportTicket.findMany({
+    where: {
+      requesterId: req.user.id,
+      category: { startsWith: DISPUTE_CATEGORY_PREFIX }
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 100
+  });
+  // Une lecture groupée pour la page entière, limitée aux tickets autorisés.
+  const links = tickets.length ? await prisma.auditLog.findMany({
+    where: { entityType: 'dispute', action: 'dispute.created', entityId: { in: tickets.map(t => t.id) } },
+    select: { entityId: true, afterData: true }
+  }) : [];
+  const byTicket = new Map(links.map(row => [row.entityId, row]));
+  const disputes = tickets.map(t => serializeDispute(bindDispute(t, byTicket.get(t.id))));
+  return ok(res, { message: 'Litiges', data: { disputes } });
+});
+
+export const getDispute = handle('disputes.get', async (req, res) => {
+  const dispute = await disputeThread(await readableDispute(req));
+  return ok(res, { message: 'Litige', data: { dispute } });
 });
 
 export const openDispute = handle('disputes.open', async (req, res) => {
@@ -6800,26 +6925,30 @@ export const openDispute = handle('disputes.open', async (req, res) => {
     : `Litige ${category} · ${parcel.trackingNumber}`;
 
   const reference = `DIS-${Date.now().toString(36).toUpperCase()}`;
-  const ticket = await prisma.supportTicket.create({
-    data: {
-      reference,
-      subject,
-      body: description,
-      requesterId: req.user.id,
-      category: `${DISPUTE_CATEGORY_PREFIX}${category}`,
-      status: 'open',
-      priority: category === 'lost' || category === 'damage' ? 'high' : 'normal'
-    }
-  });
-  await prisma.auditLog.create({
-    data: {
-      actorId: req.user.id,
-      actorRole: req.user.role,
-      action: 'dispute.created',
-      entityType: 'dispute',
-      entityId: ticket.id,
-      afterData: { actorName: req.user.fullName, parcelId: parcel.id }
-    }
+  // Une création partielle laisserait un litige impossible à retrouver depuis le colis.
+  const ticket = await prisma.$transaction(async (tx) => {
+    const ticket = await tx.supportTicket.create({
+      data: {
+        reference,
+        subject,
+        body: description,
+        requesterId: req.user.id,
+        category: `${DISPUTE_CATEGORY_PREFIX}${category}`,
+        status: 'open',
+        priority: category === 'lost' || category === 'damage' ? 'high' : 'normal'
+      }
+    });
+    await tx.auditLog.create({
+      data: {
+        actorId: req.user.id,
+        actorRole: req.user.role,
+        action: 'dispute.created',
+        entityType: 'dispute',
+        entityId: ticket.id,
+        afterData: { actorName: req.user.fullName, parcelId: parcel.id, parcelTrackingNumber: parcel.trackingNumber }
+      }
+    });
+    return ticket;
   });
   const enriched = { ...ticket, parcelId: parcel.id, parcelTrackingNumber: parcel.trackingNumber };
   return ok(res, {
@@ -6830,13 +6959,8 @@ export const openDispute = handle('disputes.open', async (req, res) => {
 });
 
 export const commentDispute = handle('disputes.comment', async (req, res) => {
-  const ticket = await prisma.supportTicket.findFirst({
-    where: {
-      id: req.params.disputeId,
-      category: { startsWith: DISPUTE_CATEGORY_PREFIX }
-    }
-  });
-  if (!ticket) throw new NotFoundError('Litige introuvable');
+  const ticket = await readableDispute(req);
+  if (ticket.status === 'resolved') throw new ConflictError('Ce litige est clôturé');
   const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
   if (message.length === 0) {
     throw new ValidationError([{ path: 'body.message', message: 'Message requis' }]);
@@ -6851,22 +6975,8 @@ export const commentDispute = handle('disputes.comment', async (req, res) => {
       afterData: { actorName: req.user.fullName, message }
     }
   });
-  const events = await prisma.auditLog.findMany({
-    where: { entityType: 'dispute', entityId: ticket.id },
-    orderBy: { createdAt: 'asc' },
-    take: 200
-  });
-  const serialized = events.map((e) => ({
-    id: e.id,
-    type: e.action?.split('.').pop() || 'event',
-    actorName: typeof e.afterData?.actorName === 'string' ? e.afterData.actorName : null,
-    message: typeof e.afterData?.message === 'string' ? e.afterData.message : null,
-    occurredAt: e.createdAt?.toISOString() ?? null
-  }));
-  return ok(res, {
-    message: 'Commentaire ajouté',
-    data: { dispute: serializeDispute(ticket, serialized) }
-  });
+  const dispute = await disputeThread(ticket);
+  return ok(res, { message: 'Commentaire ajouté', data: { dispute } });
 });
 
 export const createShipmentBatchStopEvent = handle('shipment.batch.events.create', async (req, res) => {
@@ -6911,6 +7021,7 @@ export const createShipmentBatchStopEvent = handle('shipment.batch.events.create
 // Origine : departureZone de l'annonce → JourneyLive si disponible → première offre (fallback).
 // Les coord destinataires viennent de `parcel.arrivalZone` (Zone.latitude/longitude).
 export const advertisementOptimizeRoute = handle('advertisements.optimizeRoute', async (req, res) => {
+  if (req.user.role === 'driver') await requireMembership(req.user.id, 'driver');
   const ad = await prisma.advertisement.findUnique({
     where: { id: req.params.advertisementId },
     include: { departureZone: { select: { latitude: true, longitude: true } } }
@@ -7212,7 +7323,9 @@ export const advertisementManifest = handle('advertisements.manifest', async (re
     orderBy: { createdAt: 'asc' }
   });
 
-  const stops = (advertisement.transitLine?.stops ?? []).map((stop) => ({
+  // Les cars et taxis sans ligne officielle utilisent les zones du départ publié.
+  const customStops = advertisement.transitLine ? null : advertisement.metadata?.itinerary?.stops;
+  const stops = (advertisement.transitLine?.stops ?? customStops?.map((s, order) => ({ ...s, order, label: s.name })) ?? []).map((stop) => ({
     order: stop.order,
     label: stop.label,
     zoneId: stop.zoneId,
@@ -7224,13 +7337,15 @@ export const advertisementManifest = handle('advertisements.manifest', async (re
   const unassigned = [];
   for (const offer of offers) {
     const serialized = serializeAdvertisementOffer(offer, { viewer: req.user });
+    const boarding = customStops ? customStops.findIndex(s => s.zoneId === offer.parcel?.departureZoneId) : offer.boardingStopOrder;
+    const dropOff = customStops ? customStops.findIndex(s => s.zoneId === offer.parcel?.arrivalZoneId) : offer.dropOffStopOrder;
     let placed = false;
-    if (offer.boardingStopOrder !== null && stopByOrder.has(offer.boardingStopOrder)) {
-      stopByOrder.get(offer.boardingStopOrder).picked.push(serialized);
+    if (stopByOrder.has(boarding)) {
+      stopByOrder.get(boarding).picked.push(serialized);
       placed = true;
     }
-    if (offer.dropOffStopOrder !== null && stopByOrder.has(offer.dropOffStopOrder)) {
-      stopByOrder.get(offer.dropOffStopOrder).dropOffs.push(serialized);
+    if (stopByOrder.has(dropOff)) {
+      stopByOrder.get(dropOff).dropOffs.push(serialized);
       placed = true;
     }
     if (!placed) unassigned.push(serialized);
@@ -7631,7 +7746,7 @@ export const createVehicle = handle('vehicles.create', async (req, res) => {
 export const listVehicles = handle('vehicles.list', async (req, res) => {
   const where = req.user.role === 'admin' ? { garageId: req.user.garageId, deletedAt: null } : { deletedAt: null };
   const vehicles = await prisma.vehicle.findMany({ where, include: { garage: true, driver: true }, orderBy: { createdAt: 'desc' } });
-  return ok(res, { message: 'Vehicules', data: { vehicles } });
+  return ok(res, { message: 'Vehicules', data: { vehicles: vehicles.map(v => ({ ...v, driver: serializeUser(v.driver) })) } });
 });
 
 export const updateVehicleStatus = handle('vehicles.status', async (req, res) => {
@@ -7683,18 +7798,18 @@ export const upsertDriverVehicle = handle('driver.vehicle.upsert', async (req, r
 // ============================================================
 
 export const garageDrivers = handle('garage.drivers', async (req, res) => {
-  const drivers = await prisma.user.findMany({ where: { role: 'driver', garageId: req.user.garageId, status: 'active' }, include: driverInclude });
+  const drivers = await prisma.user.findMany({ where: { role: 'driver', garageId: garageOf(req.user), deletedAt: null, status: 'active' }, include: driverInclude });
   return ok(res, { message: 'Chauffeurs zone', data: { drivers: drivers.map(serializeUser) } });
 });
 
 export const garageStats = handle('garage.stats', async (req, res) => {
-  const garageId = req.user.garageId;
+  const garageId = garageOf(req.user);
   const baseWhere = { OR: [{ departureGarageId: garageId }, { arrivalGarageId: garageId }], deletedAt: null };
   const [totalParcels, activeParcels, deliveredToday, activeDrivers, revenue, grouped] = await Promise.all([
     prisma.parcel.count({ where: baseWhere }),
     prisma.parcel.count({ where: { ...baseWhere, status: { in: ACTIVE_PARCEL_STATUSES } } }),
     prisma.parcel.count({ where: { ...baseWhere, status: 'delivered', deliveryDate: { gte: new Date(new Date().toDateString()) } } }),
-    prisma.user.count({ where: { garageId, role: 'driver', driverStatus: 'available' } }),
+    prisma.user.count({ where: { garageId, role: 'driver', status: 'active', deletedAt: null, driverStatus: 'available' } }),
     prisma.payment.aggregate({ where: { parcel: baseWhere, status: 'completed' }, _sum: { amount: true } }),
     prisma.parcel.groupBy({ by: ['status'], where: baseWhere, _count: { status: true } })
   ]);
@@ -7705,11 +7820,6 @@ export const garageStats = handle('garage.stats', async (req, res) => {
 // ============================================================
 // RAPPORTS - Agregation par periode
 // ============================================================
-
-function garageScopeWhere(garageId) {
-  if (!garageId) return { id: '00000000-0000-0000-0000-000000000000' };
-  return { OR: [{ departureGarageId: garageId }, { arrivalGarageId: garageId }] };
-}
 
 function isoDate(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -7834,8 +7944,10 @@ async function buildPeriodReport({ scope, from, to, bucket }) {
 // ============================================================
 
 async function globalStats() {
-  const startOfDay = new Date(new Date().toDateString());
-  const [totalUsers, totalDrivers, totalClients, totalGarages, totalZones, totalVehicles, totalParcels, parcelsInTransit, parcelsDeliveredToday, parcelsPending, totalRevenue] =
+  const now = new Date();
+  const startOfDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const [totalUsers, totalDrivers, totalClients, totalGarages, totalZones, totalVehicles,
+    grouped, parcelsDeliveredToday, availableDrivers, totalRevenue, monthly] =
     await Promise.all([
       prisma.user.count({ where: { status: { not: 'deleted' } } }),
       prisma.user.count({ where: { role: 'driver', status: 'active' } }),
@@ -7843,12 +7955,13 @@ async function globalStats() {
       prisma.garage.count({ where: { deletedAt: null } }),
       prisma.zone.count(),
       prisma.vehicle.count({ where: { deletedAt: null } }),
-      prisma.parcel.count({ where: { deletedAt: null } }),
-      prisma.parcel.count({ where: { status: 'in_transit' } }),
-      prisma.parcel.count({ where: { status: 'delivered', deliveryDate: { gte: startOfDay } } }),
-      prisma.parcel.count({ where: { status: 'pending' } }),
-      prisma.payment.aggregate({ where: { status: 'completed' }, _sum: { amount: true } })
+      prisma.parcel.groupBy({ by: ['status'], where: { deletedAt: null }, _count: { status: true } }),
+      prisma.parcel.count({ where: { deletedAt: null, status: 'delivered', deliveryDate: { gte: startOfDay } } }),
+      prisma.user.count({ where: { role: 'driver', driverStatus: 'available', status: 'active', deletedAt: null } }),
+      prisma.payment.aggregate({ where: { status: 'completed' }, _sum: { amount: true } }),
+      monthlyActivity(prisma, now)
     ]);
+  const parcelsByStatus = Object.fromEntries(grouped.map(row => [row.status, row._count.status]));
   return {
     totalUsers,
     totalDrivers,
@@ -7856,13 +7969,16 @@ async function globalStats() {
     totalGarages,
     totalZones,
     totalVehicles,
-    totalParcels,
-    parcelsInTransit,
+    totalParcels: grouped.reduce((total, row) => total + row._count.status, 0),
+    parcelsByStatus,
+    parcelsInTransit: parcelsByStatus.in_transit ?? 0,
     parcelsDeliveredToday,
-    parcelsPending,
+    parcelsPending: parcelsByStatus.pending ?? 0,
+    availableDrivers,
     totalRevenue: Number(totalRevenue._sum.amount || 0),
-    revenueThisMonth: Number(totalRevenue._sum.amount || 0),
-    revenueLastMonth: 0,
+    monthly,
+    revenueThisMonth: monthly.at(-1).amount,
+    revenueLastMonth: monthly.at(-2).amount,
     parcelsByRegion: {},
     dailyStats: [],
     garagePerformance: []
@@ -7942,13 +8058,13 @@ export const driverStats = handle('driver.stats', async (req, res) => {
 
 export const garageDailyReport = handle('garage.reportDaily', async (req, res) => {
   const range = dayRange(req.query.date);
-  const report = await buildPeriodReport({ scope: garageScopeWhere(req.user.garageId), ...range });
+  const report = await buildPeriodReport({ scope: staffScope(req.user), ...range });
   return ok(res, { message: 'Rapport journalier', data: { report: { date: range.date, ...report } } });
 });
 
 export const garageMonthlyReport = handle('garage.reportMonthly', async (req, res) => {
   const range = monthRange(req.query.year, req.query.month);
-  const report = await buildPeriodReport({ scope: garageScopeWhere(req.user.garageId), ...range });
+  const report = await buildPeriodReport({ scope: staffScope(req.user), ...range });
   return ok(res, {
     message: 'Rapport mensuel',
     data: { report: { year: range.year, month: range.month, ...report } }
@@ -7956,8 +8072,8 @@ export const garageMonthlyReport = handle('garage.reportMonthly', async (req, re
 });
 
 export const garageExport = handle('garage.export', async (req, res) => {
-  const parcels = await prisma.parcel.findMany({ where: { OR: [{ departureGarageId: req.user.garageId }, { arrivalGarageId: req.user.garageId }] }, include: parcelInclude });
-  return ok(res, { message: 'Export zone', data: { data: parcels.map(p => serializeParcel(p, { viewer: req.user })) } });
+  const parcels = await prisma.parcel.findMany({ where: { ...staffScope(req.user), deletedAt: null }, include: parcelInclude });
+  return ok(res, { message: 'Export zone', data: { data: parcels.map(serializeParcel) } });
 });
 
 export const superAdminDailyReport = handle('super.reportDaily', async (req, res) => {
@@ -8013,6 +8129,7 @@ export const superAdminCreateUser = handle('super.userCreate', async (req, res) 
     throw new ForbiddenError('Seul un super admin peut créer un compte avec ce rôle');
   }
 
+  await validateGarageLink(prisma, req.body.garageId);
   const pinHash = req.body.pin ? await bcrypt.hash(req.body.pin, 12) : null;
   const passwordHash = req.body.password ? await bcrypt.hash(req.body.password, 12) : null;
   const user = await prisma.$transaction(async (tx) => {
@@ -8028,6 +8145,7 @@ export const superAdminCreateUser = handle('super.userCreate', async (req, res) 
         garageId: req.body.garageId,
         city: req.body.city,
         region: req.body.region,
+        address: req.body.address,
         isProfileComplete: true
       },
       include: driverInclude
@@ -8054,10 +8172,23 @@ export const superAdminUserDetail = handle('super.userDetail', async (req, res) 
   return ok(res, { message: 'Detail utilisateur', data: { user: { ...serializeUser(user), score: user.score, garage: serializeGarage(user.garage), stats } } });
 });
 
+// Le support général gère les comptes publics. Le filtre de rôle fait
+// partie de l'écriture pour résister à une promotion concurrente du compte.
+async function managedUserWhere(req, changeStatus = false) {
+  const id = req.params.userId;
+  const target = await prisma.user.findFirst({ where: { id, deletedAt: null }, select: { role: true, status: true } });
+  if (!target || target.status === 'deleted') throw new NotFoundError('Compte introuvable.');
+  if (req.user.role !== 'super_admin' && !['driver', 'client'].includes(target.role)) throw new ForbiddenError();
+  if (changeStatus && (req.user.id === id || target.role === 'super_admin')) throw new ForbiddenError();
+  return { id, role: target.role, deletedAt: null };
+}
+
 export const superAdminUpdateUser = handle('super.userUpdate', async (req, res) => {
   const allowed = ['fullName', 'email', 'phone', 'garageId', 'city', 'region', 'address', 'driverStatus'];
+  const where = await managedUserWhere(req);
+  await validateGarageLink(prisma, req.body.garageId);
   const user = await prisma.user.update({
-    where: { id: req.params.userId },
+    where,
     data: cleanUndefined(Object.fromEntries(allowed.map((key) => [key, req.body[key]]))),
     include: driverInclude
   });
@@ -8116,17 +8247,19 @@ export const superAdminUpdateUserRole = handle('super.userRole', async (req, res
 });
 
 export const superAdminUpdateUserStatus = handle('super.userStatus', async (req, res) => {
-  const user = await prisma.user.update({ where: { id: req.params.userId }, data: { status: req.body.status }, include: { garage: true } });
+  if (!['active', 'suspended'].includes(req.body.status)) throw new ValidationError([], 'Statut invalide.');
+  const user = await prisma.user.update({ where: await managedUserWhere(req, true), data: { status: req.body.status }, include: { garage: true } });
   return ok(res, { message: 'Statut mis a jour', data: { user: serializeUser(user) } });
 });
 
 export const superAdminDeleteUser = handle('super.userDelete', async (req, res) => {
-  const user = await prisma.user.update({ where: { id: req.params.userId }, data: { status: 'deleted', deletedAt: new Date() }, include: { garage: true } });
+  const user = await prisma.user.update({ where: await managedUserWhere(req, true), data: { status: 'deleted', deletedAt: new Date() }, include: { garage: true } });
   return ok(res, { message: 'Utilisateur supprime', data: { user: serializeUser(user) } });
 });
 
 export const superAdminResetUserPin = handle('super.userResetPin', async (req, res) => {
   const { userId } = req.params;
+  const where = await managedUserWhere(req);
 
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user || user.status === 'deleted') throw new NotFoundError('Utilisateur introuvable');
@@ -8135,7 +8268,7 @@ export const superAdminResetUserPin = handle('super.userResetPin', async (req, r
   const pinHash = await bcrypt.hash(pin, 12);
 
   await prisma.$transaction(async (tx) => {
-    await tx.user.update({ where: { id: userId }, data: { pinHash } });
+    await tx.user.update({ where, data: { pinHash } });
 
     await tx.notification.create({
       data: {
@@ -8241,15 +8374,8 @@ export const superAdminDeleteGarage = handle('super.garageDelete', async (req, r
 // SUPER ADMIN - Parcels
 // ============================================================
 
-export const superAdminUpdateParcel = handle('super.parcelUpdate', async (req, res) => {
-  const allowed = ['receiverAddress', 'receiverName', 'receiverPhone', 'notes', 'price', 'totalAmount', 'arrivalGarageId', 'departureGarageId'];
-  const parcel = await prisma.parcel.update({
-    where: { id: req.params.parcelId },
-    data: cleanUndefined(Object.fromEntries(allowed.map((key) => [key, req.body[key]]))),
-    include: parcelInclude
-  });
-  return ok(res, { message: 'Colis mis a jour', data: { parcel: serializeParcel(parcel) } });
-});
+// Même circuit de modification, de verrouillage et d'audit que le garage.
+export const superAdminUpdateParcel = updateParcel;
 
 // ============================================================
 // AUDIT LOGS - Journaux d'audit
@@ -8369,6 +8495,7 @@ export const getPublicBroadcasts = handle('config.broadcasts', async (_req, res)
 // les paramètres métier nécessaires à l'affichage et aux calculs côté app.
 async function readPublicConfig() {
   const keys = [
+    ...SITE_KEYS,
     'score.deliveryCompleted',
     'score.signupBonus',
     'score.cfaPerPoint',
@@ -8573,6 +8700,7 @@ async function readPublicConfig() {
     // favicon, icônes notification). Consommé par `applyBranding()` côté web
     // (CSS vars + meta theme-color + favicon) et par `GET /manifest.webmanifest`.
     // Mobile ne consomme pas ce bloc (branding natif compilé, hors scope).
+    ...publicSiteConfig(map),
     branding: { ...brandingCfg.branding },
     // Phase 6 externalisation : fallbacks de notifications (titre/corps quand
     // le push backend n'en transporte pas) + icône/badge par défaut + liste
@@ -8709,13 +8837,19 @@ function serializeApiKey(row, { includeSecret = null } = {}) {
   };
 }
 
-export const listApiKeys = handle('admin.apiKeys.list', async (_req, res) => {
+export const listApiKeys = handle('admin.apiKeys.list', async (req, res) => {
   const rows = await prisma.apiKey.findMany({
     orderBy: { createdAt: 'desc' }
   });
   return ok(res, {
     message: 'Clés API partenaires',
-    data: { keys: rows.map((r) => serializeApiKey(r)) }
+    // Les URL peuvent contenir des paramètres privés du partenaire.
+    // Le support vérifie l'état de l'intégration sans recevoir sa destination.
+    data: { keys: rows.map(row => {
+      const key = serializeApiKey(row);
+      if (req.user.role !== 'super_admin') key.webhookUrl = null;
+      return key;
+    }) }
   });
 });
 
@@ -8729,6 +8863,7 @@ export const createApiKey = handle('admin.apiKeys.create', async (req, res) => {
     : [];
   const webhookUrl = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl.trim() : null;
 
+  if (webhookUrl) checkedUrl(webhookUrl);
   const { keyId, secret } = generateApiKey();
   const keyHash = hashApiSecret(secret);
   // Si aucun webhookSecret fourni, on en génère un aussi (secret de signature
@@ -8798,7 +8933,11 @@ export const updateApiKey = handle('admin.apiKeys.update', async (req, res) => {
   if (Array.isArray(req.body?.scopes)) {
     data.scopes = req.body.scopes.filter((s) => typeof s === 'string' && s.length > 0);
   }
+  // Les anciennes versions Flutter envoient null pour retirer un webhook.
+  // Un champ absent doit au contraire laisser l'adresse existante intacte.
+  if (req.body?.webhookUrl === null) data.webhookUrl = null;
   if (typeof req.body?.webhookUrl === 'string') data.webhookUrl = req.body.webhookUrl.trim() || null;
+  if (data.webhookUrl) checkedUrl(data.webhookUrl);
   if (typeof req.body?.active === 'boolean') data.active = req.body.active;
 
   const updated = await prisma.apiKey.update({
@@ -9759,173 +9898,11 @@ export const driverParcelCommission = handle('driver.parcelCommission', async (r
   });
 });
 
-export const driverPayCommission = handle('driver.payCommission', async (req, res) => {
-  const parcel = await findAccessibleParcelForDriver(req.user, req.params.parcelId);
-  const source = req.body.source || 'auto';
-  if (!['auto', 'wallet', 'score'].includes(source)) {
-    throw new ValidationError([{ path: 'body.source', message: 'Source invalide (wallet, score ou auto)' }]);
-  }
-
-  const baseAmount = number(req.body.amount) || Number(parcel.price || parcel.totalAmount || 0);
-  if (baseAmount <= 0) {
-    throw new ValidationError([{ path: 'body.amount', message: 'Montant de livraison introuvable pour ce colis' }]);
-  }
-
-  const cfg = await activeCommissionConfig('local');
-  if (!cfg) {
-    throw new ValidationError([{ path: 'params.parcelId', message: 'Commission non configurée. L\'administrateur doit définir CommissionConfig.' }]);
-  }
-  const commission = calculateCommissionSync(baseAmount, cfg.percentage, cfg.minAmount, cfg.maxAmount);
-  if (commission === null) {
-    throw new ValidationError([{ path: 'params.parcelId', message: 'Commission non calculable (configuration incomplète).' }]);
-  }
-
-  const [paidWallet, paidScore] = await Promise.all([
-    prisma.walletTransaction.findFirst({
-      where: { parcelId: parcel.id, walletUserId: req.user.id, type: 'commission', status: 'completed' }
-    }),
-    prisma.scoreTransaction.findFirst({
-      where: { parcelId: parcel.id, userId: req.user.id, type: 'commission_deduction' }
-    })
-  ]);
-  if (paidWallet || paidScore) {
-    throw new ConflictError('La commission de ce colis a deja ete payee');
-  }
-
-  const outcome = await prisma.$transaction(async (tx) => {
-    let walletDebited = 0;
-    let pointsDebited = 0;
-    let debt = 0;
-    let transaction = null;
-
-    if (source === 'auto') {
-      // La commission non couverte devient une dette ; seul le plafond
-      // `commission.debtLimit` peut refuser (AppError propagée au client).
-      const deduction = await deductCashCommission({
-        parcelId: parcel.id,
-        driverId: req.user.id,
-        commission,
-        tx,
-        req
-      });
-      walletDebited = deduction.walletDeducted;
-      pointsDebited = deduction.pointsDeducted;
-      debt = deduction.debt ?? 0;
-    } else if (source === 'wallet') {
-      const wallet = await tx.wallet.upsert({
-        where: { userId: req.user.id },
-        update: {},
-        create: { userId: req.user.id }
-      });
-      const balanceBefore = Number(wallet.balance);
-      if (balanceBefore < commission) {
-        throw new ValidationError(
-          [{ path: 'body.source', message: `Solde wallet insuffisant (${balanceBefore} FCFA disponibles)` }],
-          'Solde insuffisant pour la commission'
-        );
-      }
-
-      await tx.wallet.update({
-        where: { userId: req.user.id },
-        data: {
-          balance: { decrement: commission },
-          totalSpent: { increment: commission },
-          totalCommissionsPaid: { increment: commission },
-          lastActivityAt: new Date()
-        }
-      });
-      transaction = await tx.walletTransaction.create({
-        data: {
-          walletUserId: req.user.id,
-          type: 'commission',
-          amount: commission,
-          balanceBefore,
-          balanceAfter: balanceBefore - commission,
-          parcelId: parcel.id,
-          description: `Commission colis ${parcel.trackingNumber} (${commission} FCFA)`,
-          origin: 'driver_payment',
-          status: 'completed'
-        }
-      });
-      walletDebited = commission;
-    } else {
-      const cfaPerPoint = await getCfaPerPoint(tx);
-      const pointsNeeded = Math.ceil(commission / cfaPerPoint);
-      const score = await tx.score.upsert({
-        where: { userId: req.user.id },
-        update: {},
-        create: { userId: req.user.id }
-      });
-      if (score.points < pointsNeeded) {
-        throw new ValidationError(
-          [{ path: 'body.source', message: `Points insuffisants (${score.points} disponibles, ${pointsNeeded} requis)` }],
-          'Points insuffisants pour la commission'
-        );
-      }
-
-      await tx.score.update({
-        where: { userId: req.user.id },
-        data: { points: { decrement: pointsNeeded }, totalSpent: { increment: pointsNeeded }, lastUpdated: new Date() }
-      });
-      await tx.scoreTransaction.create({
-        data: {
-          userId: req.user.id,
-          amount: -pointsNeeded,
-          type: 'commission_deduction',
-          source: 'driver_payment',
-          parcelId: parcel.id,
-          description: `Commission colis ${parcel.trackingNumber} (${pointsNeeded} pts = ${commission} FCFA)`,
-          metadata: { commission, cfaPerPoint }
-        }
-      });
-      pointsDebited = pointsNeeded;
-    }
-
-    await tx.notification.create({
-      data: {
-        userId: req.user.id,
-        type: 'commission_paid',
-        title: 'Commission payee',
-        body: `Commission de ${commission} FCFA payee pour le colis ${parcel.trackingNumber}`
-          + ` (Wallet: ${walletDebited} FCFA, Points: ${pointsDebited} pts).`,
-        data: { parcelId: parcel.id, commission, walletDebited, pointsDebited }
-      }
-    });
-
-    await audit(tx, req, {
-      action: 'commission.pay',
-      entityType: 'parcel',
-      entityId: parcel.id,
-      afterData: { commission, source, walletDebited, pointsDebited }
-    });
-
-    return { walletDebited, pointsDebited, debt, transaction };
-  });
-
-  const [walletAfter, scoreAfter] = await Promise.all([
-    prisma.wallet.findUnique({ where: { userId: req.user.id } }),
-    prisma.score.findUnique({ where: { userId: req.user.id } })
-  ]);
-
-  return ok(res, {
-    message: 'Commission payee',
-    data: {
-      result: {
-        success: true,
-        message: 'Commission payee',
-        commission,
-        walletDebited: outcome.walletDebited,
-        pointsDebited: outcome.pointsDebited,
-        newWalletBalance: walletAfter ? Number(walletAfter.balance) : 0,
-        newScoreBalance: scoreAfter ? scoreAfter.points : 0,
-        debt: outcome.debt,
-        commissionDebt: walletAfter ? Number(walletAfter.commissionDebt ?? 0) : 0,
-        transaction: outcome.transaction
-          ? { id: outcome.transaction.id, type: outcome.transaction.type, amount: Number(outcome.transaction.amount) }
-          : null
-      }
-    }
-  });
+// Les anciennes applications pouvaient déclencher un second débit à la
+// livraison. La validation des espèces constitue désormais la seule créance.
+export const driverPayCommission = handle('driver.payCommission', async (req) => {
+  await findAccessibleParcelForDriver(req.user, req.params.parcelId);
+  throw new ConflictError('Après validation des espèces, réglez la commission par PayDunya dans Mes dettes.');
 });
 
 // ============================================================

@@ -9,13 +9,22 @@ import {
   baseUpdateSchema
 } from './reference-data.service.js';
 
+// Les photos sont gérées en galerie. Réserver leur code évite d'afficher
+// une obligation qui ne serait jamais comptabilisée dans le dossier.
+const code = z.string().trim().min(1).max(64).refine(value =>
+  value.toLowerCase().replace(/[\s-]+/g, '_').replace(/[^a-z0-9_]/g, '') !== 'vehicle_photo',
+  'Code réservé aux photos du véhicule'
+);
+
 const createSchema = baseCreateSchema.extend({
-  appliesTo: z.string().trim().min(1).max(32),
+  code,
+  appliesTo: z.enum(['driver', 'vehicle', 'user']),
   isRequired: z.boolean().optional()
 });
 
 const updateSchema = baseUpdateSchema.extend({
-  appliesTo: z.string().trim().min(1).max(32).optional(),
+  code: code.optional(),
+  appliesTo: z.enum(['driver', 'vehicle', 'user']).optional(),
   isRequired: z.boolean().optional()
 });
 

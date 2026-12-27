@@ -113,6 +113,7 @@ enum PaymentMethod {
   orange_money
   card
   cash
+  paydunya
 }
 
 enum PaymentStatus {
@@ -231,6 +232,7 @@ enum TransitDirection {
 }
 
 model User {
+  membershipInvoices         MembershipInvoice[]
   operationRequests         OperationRequest[]
   savedRecipients           SavedRecipient[]
   journeyEvents             JourneyEvent[]
@@ -1128,6 +1130,7 @@ model IdentityVerification {
   user             User           @relation("IdentityOwner", fields: [userId], references: [id], onDelete: Cascade)
   reviewer         User?          @relation("IdentityReviewer", fields: [reviewedBy], references: [id], onDelete: SetNull)
 
+  @@index([userId, documentType, createdAt])
   @@map("identity_verifications")
 }
 
@@ -2215,4 +2218,35 @@ model ParcelDispatchOffer {
   @@unique([dispatchId, driverId])
   @@index([driverId, status, expiresAt])
   @@map("parcel_dispatch_offers")
+}
+
+// Le tarif est versionné pour refuser une confirmation sur un formulaire périmé.
+model MembershipPlan {
+  code         String @id
+  enabled      Boolean @default(false)
+  priceXof     Int @map("price_xof")
+  durationDays Int @map("duration_days")
+  revision     Int @default(1)
+
+  @@map("membership_plans")
+}
+
+// Chaque facture garde son offre d'origine, même si le tarif change ensuite.
+// Une facture en attente n'ouvre jamais de droit (expiresAt reste nul).
+model MembershipInvoice {
+  token        String @id
+  userId       String @map("user_id") @db.Uuid
+  owner        User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  plan         String
+  priceXof     Int @map("price_xof")
+  durationDays Int @map("duration_days")
+  revision     Int
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  paidAt       DateTime? @map("paid_at") @db.Timestamptz
+  expiresAt    DateTime? @map("expires_at") @db.Timestamptz
+  checkoutUrl  String? @map("checkout_url")
+
+  @@index([userId, plan, expiresAt])
+  @@index([plan, expiresAt])
+  @@map("membership_invoices")
 }

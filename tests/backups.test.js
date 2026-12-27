@@ -156,6 +156,12 @@ describe('backup service', () => {
 
       // Rétention à 2 : la plus ancienne des trois a disparu, fichier et ligne.
       const oldest = runs[0];
+      // Le dump est marqué terminé avant le nettoyage asynchrone. Attendre
+      // cette deuxième opération, puis vérifier séparément la base et le disque.
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline && await prisma.backup.findUnique({ where: { id: oldest.id } })) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
       expect(await prisma.backup.findUnique({ where: { id: oldest.id } })).toBeNull();
       await expect(fs.access(backupService.resolveBackupPath(oldest.fileUrl))).rejects.toThrow();
     }, 30_000);

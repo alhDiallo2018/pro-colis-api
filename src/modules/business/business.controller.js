@@ -1,3 +1,4 @@
+import { membership, requireMembership } from '../memberships/service.js';
 import { handle, parse } from '../../utils/checked-endpoint.js';
 import { z } from 'zod';
 import { prisma } from '../../config/prisma.js';
@@ -25,6 +26,7 @@ export const requireBusiness = handle('business.access', async (req, res, next) 
     where: { userId: req.user.id }, select: { status: true, companyName: true }
   });
   if (profile?.status !== 'approved') throw new ForbiddenError('Un compte professionnel validé est nécessaire.');
+  await requireMembership(req.user.id, 'business');
   req.business = profile;
   return next();
 });
@@ -32,7 +34,8 @@ export const batchAccess = (req, res, next) => req.user.role === 'super_admin' ?
 
 export const getProfile = handle('business.profile', async (req, res) => {
   const profile = await prisma.businessProfile.findUnique({ where: { userId: req.user.id } });
-  return ok(res, { data: { profile, requireApproval: await requireApproval(prisma) } });
+  return ok(res, { data: { profile, requireApproval: await requireApproval(prisma),
+    membership: await membership(req.user.id, 'business') } });
 });
 
 export const submitProfile = handle('business.submit', async (req, res) => {
@@ -59,7 +62,8 @@ export const submitProfile = handle('business.submit', async (req, res) => {
     }
     return saved;
   });
-  return ok(res, { status: 201, data: { profile } });
+  return ok(res, { status: 201, data: { profile, requireApproval: await requireApproval(prisma),
+    membership: await membership(req.user.id, 'business') } });
 });
 
 export const listProfiles = handle('business.list', async (req, res) => {
@@ -98,7 +102,7 @@ export const reviewProfile = handle('business.review', async (req, res) => {
     await audit(tx, req, 'business.review', userId, { status });
     await tx.notification.create({ data: {
       userId, type: 'business_' + status, title: 'Compte professionnel',
-      body: status === 'approved' ? 'Votre espace professionnel est activé.' : 'Consultez le motif de la décision dans votre profil.',
+      body: status === 'approved' ? 'Dossier validé. Consultez les conditions d’accès dans votre espace professionnel.' : 'Consultez le motif de la décision dans votre profil.',
       data: { status }
     } });
   });
@@ -129,6 +133,7 @@ export const partner = scope => handle('business.partner', async (req, res, next
       owner.deletedAt || owner.status !== 'active' || owner.businessProfile?.status !== 'approved') {
     throw new UnauthorizedError('Clé API invalide ou inactive.');
   }
+  await requireMembership(owner.id, 'business');
   if (!key.scopes.includes(scope)) throw new ForbiddenError('Autorisation manquante pour cette clé.');
   await prisma.apiKey.update({ where: { id: key.id }, data: { lastUsedAt: new Date() } });
   req.user = owner;

@@ -1,3 +1,4 @@
+import { processCompletedPayment } from '../src/modules/paydunya.controller.js';
 import request from 'supertest';
 import { app } from '../src/app.js';
 import { prisma } from '../src/config/prisma.js';
@@ -18,6 +19,7 @@ describe('cash payment reconciliation', () => {
   let driverId;
   let clientId;
   let garageId;
+  let config;
 
   async function register(phonePrefix, fullName, role) {
     const publicRole = ['client', 'driver'].includes(role) ? role : 'client';
@@ -69,6 +71,11 @@ describe('cash payment reconciliation', () => {
   }
 
   beforeAll(async () => {
+    if (!await prisma.commissionConfig.findFirst({ where: { isActive: true } })) {
+      config = await prisma.commissionConfig.create({ data: {
+        profile: 'local', percentage: 5, minAmount: 100, maxAmount: 1000, isActive: true, effectiveFrom: new Date()
+      } });
+    }
     const admin = await register('75', 'Admin Cash Test', 'super_admin');
     const driver = await register('76', 'Chauffeur Cash Test', 'driver');
     const client = await register('78', 'Client Cash Test', 'client');
@@ -107,12 +114,15 @@ describe('cash payment reconciliation', () => {
         ]
       }
     });
-    await prisma.payment.deleteMany({ where: { parcelId: { in: parcelIds } } });
+    await prisma.payment.deleteMany({ where: { userId: { in: userIds } } });
+    await prisma.walletTransaction.deleteMany({ where: { walletUserId: { in: userIds } } });
+    await prisma.scoreTransaction.deleteMany({ where: { userId: { in: userIds } } });
     await prisma.parcelEvent.deleteMany({ where: { parcelId: { in: parcelIds } } });
     await prisma.parcel.deleteMany({ where: { id: { in: parcelIds } } });
     await prisma.refreshToken.deleteMany({ where: { userId: { in: userIds } } });
     await prisma.user.deleteMany({ where: { id: { in: userIds } } });
     if (garageId) await prisma.garage.delete({ where: { id: garageId } });
+    if (config) await prisma.commissionConfig.delete({ where: { id: config.id } });
     await prisma.$disconnect();
   });
 
@@ -227,5 +237,90 @@ describe('cash payment reconciliation', () => {
     expect(cash.status).toBe(200);
     expect(cash.body.parcel.paymentChannel).toBe('cash');
     expect(cash.body.parcel.cashCollectionPoint).toBe('receiver_delivery');
+  });
+
+  const delivered = label => createCashParcel({
+    trackingNumber: 'PAY-' + label + '-' + suffix, status: 'delivered', collectionPoint: 'receiver_delivery'
+  });
+  const change = (id, paymentChannel, cashCollectionPoint, auth = clientAuth()) =>
+    request(app).patch('/api/v1/parcels/' + id + '/payment-channel').set(auth).send({ paymentChannel, cashCollectionPoint });
+  const declare = id => request(app).post('/api/v1/driver/parcels/' + id + '/declare-cash')
+    .set(driverAuth()).send({ amount: 7500, collectionPoint: 'receiver_delivery' });
+  const settle = (id, label) => processCompletedPayment({
+    amount: 7500, customData: { type: 'parcel', userId: clientId, parcelId: id }
+  }, 'token-' + label + suffix);
+
+  it('allows either channel after delivery, then locks the declaration and settles one commission', async () => {
+    const { id } = await delivered('SWITCH');
+    await change(id, 'platform', undefined, driverAuth()).expect(403);
+    const online = await change(id, 'platform').expect(200);
+    expect(online.body.parcel).toMatchObject({ paymentMethod: 'paydunya', cashCollectionPoint: null });
+    await declare(id).expect(409);
+    await change(id, 'cash', 'sender_pickup').expect(409);
+    const cash = await change(id, 'cash').expect(200);
+    expect(cash.body.parcel).toMatchObject({ paymentMethod: 'cash', cashCollectionPoint: 'receiver_delivery' });
+    const declaration = await declare(id).expect(201);
+    await change(id, 'platform').expect(409);
+    await request(app).post('/api/v1/super-admin/payments/' + declaration.body.payment.id + '/validate-cash')
+      .set(adminAuth()).expect(200);
+    await change(id, 'platform').expect(409);
+    const debt = async () => Number((await prisma.wallet.findUnique({ where: { userId: driverId } })).commissionDebt);
+    const due = await debt();
+    expect(due).toBeGreaterThan(0);
+    const invoice = { amount: due, customData: { type: 'commission_debt', userId: driverId, expectedAmount: due } };
+    await processCompletedPayment(invoice, 'debt-' + suffix);
+    await processCompletedPayment(invoice, 'debt-' + suffix);
+    expect(await debt()).toBe(0);
+  });
+
+  it('accepts a retry after failure and credits a delivered parcel only once across two invoices', async () => {
+    const { id } = await delivered('RETRY');
+    await prisma.parcel.update({ where: { id }, data: { paymentStatus: 'failed' } });
+    await change(id, 'platform').expect(200);
+    expect(await settle(id, 'first')).toBe('completed');
+    expect(await settle(id, 'first')).toBe('completed');
+    expect(await settle(id, 'second')).toBe('processing');
+    expect(await prisma.payment.count({ where: { parcelId: id, status: 'completed' } })).toBe(1);
+    await change(id, 'cash').expect(409);
+  });
+
+  it('flags a late PayDunya receipt after a switch to cash without crediting the driver', async () => {
+    const { id } = await delivered('LATE');
+    await change(id, 'platform').expect(200);
+    await change(id, 'cash').expect(200);
+    expect(await settle(id, 'late')).toBe('processing');
+    expect(await prisma.walletTransaction.count({ where: { parcelId: id } })).toBe(0);
+    await declare(id).expect(409);
+  });
+
+  it('serializes a cash declaration against a simultaneous switch, and refuses cancelled parcels', async () => {
+    const { id } = await delivered('RACE');
+    const replies = await Promise.all([declare(id), change(id, 'platform')]);
+    expect(replies.filter(r => r.status === 409)).toHaveLength(1);
+    expect(replies.filter(r => r.status === 200 || r.status === 201)).toHaveLength(1);
+    const cancelled = await createCashParcel({ trackingNumber: 'VOID-' + suffix, status: 'cancelled', collectionPoint: 'receiver_delivery' });
+    await change(cancelled.id, 'platform').expect(409);
+  });
+
+  it('comptabilise une seule commission à la livraison si les espèces ont été validées au départ', async () => {
+    const parcel = await createCashParcel({
+      trackingNumber: 'CASH-OTP-' + suffix, status: 'picked_up', collectionPoint: 'sender_pickup'
+    });
+    const id = parcel.id;
+    const receipt = await request(app).post('/api/v1/driver/parcels/' + id + '/declare-cash')
+      .set(driverAuth()).send({ amount: 7500, collectionPoint: 'sender_pickup' }).expect(201);
+    await request(app).post('/api/v1/super-admin/payments/' + receipt.body.payment.id + '/validate-cash')
+      .set(adminAuth()).expect(200);
+    const debtEntries = () => prisma.scoreTransaction.count({ where: { parcelId: id, type: 'commission_debt' } });
+    expect(await debtEntries()).toBe(0);
+    await prisma.otpCode.create({ data: {
+      userId: clientId, type: 'delivery:' + id, codeHash: '4321', expiresAt: new Date(Date.now() + 60000)
+    } });
+    const complete = () => request(app).put('/api/v1/driver/parcels/' + id + '/deliver').set(driverAuth()).send({ otp: '4321' });
+    const attempts = await Promise.all([complete(), complete()]);
+    expect(attempts.filter(r => r.status === 200)).toHaveLength(1);
+    expect(attempts.find(r => r.status === 200).body.parcel.cashCollectionOpen).toBe(false);
+    expect(await debtEntries()).toBe(1);
+    expect(await prisma.walletTransaction.count({ where: { parcelId: id, type: 'deposit' } })).toBe(0);
   });
 });

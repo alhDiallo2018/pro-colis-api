@@ -29,11 +29,11 @@ const NOTIFICATIONS_PREFIX = 'notifications.';
  * servent de fallback (DB vide, démarrage, test, build Vite statique).
  */
 export const BRANDING_DEFAULTS = Object.freeze({
-  appName: 'ProColis',
-  shortName: 'ProColis',
+  appName: 'SendProColis',
+  shortName: 'SendProColis',
   themeColor: '#018982',
   backgroundColor: '#FFFFFF',
-  logoUrl: '/icons/icon-192.png',
+  logoUrl: '/logo-procolis.png',
   logoDarkUrl: null,
   faviconUrl: '/favicon.ico',
   iconUrl: '/icons/icon-192.png',

@@ -160,4 +160,35 @@ describe('shuttle-operator CRUD (RBAC + ownership)', () => {
       activeScheduleCount: expect.any(Number),
     }));
   });
+
+  test('un seul import, aucun transfert de propriété et reprise des minutes par le support', async () => {
+    const number = 'KIT' + suffix;
+    const csv = Buffer.from('ligne;zone;minutes\n' + number + ';' + zone1.name + ';0\n' + number + ';' + zone2.name + ';38');
+    const send = (account, preview = false) => request(app).post(base + '/lines/import' + (preview ? '/preview' : '') +
+      '?operator=aftu&direction=aller').set(authHeader(account.token)).attach('file', csv, 'ligne.csv');
+    const agent = await registerStaff('89' + suffix, 'Support réseau', 'support');
+    users.push(agent.userId);
+    try {
+      await send({token: agent.accessToken}).expect(403);
+      await send(alice, true).expect(200);
+      expect(await prisma.transitLine.count({ where: { number } })).toBe(0);
+      // Un seul propriétaire, même en cas de confirmation simultanée.
+      const imports = await Promise.all([send(alice).expect(200), send(bob).expect(200)]);
+      expect(imports.map(r => r.body.templates[0].existing).sort()).toEqual([false, true]);
+      const owner = imports[0].body.templates[0].existing ? bob : alice;
+      const repeated = await send(bob).expect(200);
+      expect(repeated.body.templates[0].existing).toBe(true);
+      const rows = await prisma.transitLine.findMany({ where: { number } });
+      expect(rows).toHaveLength(1);
+      expect(rows[0].operatorUserId).toBe(owner.id);
+      const search = await request(app).get('/api/v1/transit/stops/search').query({ q: zone2.name }).expect(200);
+      expect(search.body.stops.map(s => s.id)).toContain(zone2.id);
+      const result = await request(app).get('/api/v1/transit/lines/' + rows[0].id + '/draft')
+        .set(authHeader(agent.accessToken)).expect(200);
+      expect(result.body.estimated).toBe(false);
+      expect(result.body.itinerary.stops[1]).toMatchObject({ zoneId: zone2.id, name: zone2.name, offsetMinutes: 38 });
+    } finally {
+      await prisma.transitLine.deleteMany({ where: { number, operatorUserId: { in: [alice.id, bob.id] } } });
+    }
+  });
 });

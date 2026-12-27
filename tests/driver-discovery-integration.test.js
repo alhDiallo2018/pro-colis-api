@@ -45,9 +45,9 @@ describe('vehicle and proximity discovery', () => {
     await prisma.user.deleteMany({ where: { id: { in: users } } });
     await prisma.$disconnect();
   });
-  test('catalogue des six types, filtre type et poids avec zone réelle', async () => {
+  test('catalogue avec taxi-brousse, filtre type et poids avec zone réelle', async () => {
     const catalog = await request(app).get('/api/v1/public/vehicle-types');
-    expect(catalog.body.vehicleTypes.map(t => t.value)).toEqual(['motorcycle', 'truck', 'van', 'tricycle', 'bus', 'gp']);
+    expect(catalog.body.vehicleTypes.map(t => t.value)).toEqual(['motorcycle', 'taxi_brousse', 'truck', 'van', 'tricycle', 'bus', 'gp']);
     const response = await request(app).get('/api/v1/public/drivers/search').query({ zoneId: zone.id, vehicleType: 'motorcycle', availableOnly: true });
     expect(response.status).toBe(200);
     expect(response.body.drivers.map(d => d.id)).toEqual([near.user.id]);
@@ -74,6 +74,20 @@ describe('vehicle and proximity discovery', () => {
     expect(response.body.drivers.map(d => d.id)).toEqual([near.user.id, far.user.id]);
     expect(response.body.drivers[0].distanceKm).toBeCloseTo(0.1, 1);
     expect(JSON.stringify(response.body)).not.toMatch(/latitude|longitude|plateNumber|discoveryPosition/);
+    // Un abonnement ne fait pas remonter un chauffeur éloigné. Le bénéfice
+    // s'applique pour des distances comparables, sans exposer sa facture.
+    await prisma.user.update({ where: { id: far.user.id }, data: { isVerified: true } });
+    await prisma.membershipInvoice.create({ data: {
+      userId: far.user.id, token: 'discovery-' + far.user.id, plan: 'driver', priceXof: 500,
+      revision: 1, durationDays: 1, paidAt: new Date(), expiresAt: new Date(Date.now() + 86400000)
+    } });
+    const search = () => request(app).get('/api/v1/client/drivers/search').set(auth(client)).query(query);
+    expect((await search()).body.drivers[0].id).toBe(near.user.id);
+    await request(app).put('/api/v1/driver/discovery-location').set(auth(far))
+      .send({ enabled: true, latitude: 12.004, longitude: -12 }).expect(200);
+    const first = (await search()).body.drivers[0];
+    expect(first).toMatchObject({ id: far.user.id, featured: true });
+    expect(first).not.toHaveProperty('membershipInvoices');
     await request(app).put('/api/v1/driver/discovery-location').set(auth(near)).send({ enabled: false }).expect(200);
     expect(await prisma.driverDiscoveryPosition.count({ where: { driverId: near.user.id } })).toBe(0);
     await prisma.driverDiscoveryPosition.update({ where: { driverId: far.user.id }, data: { updatedAt: new Date(Date.now() - 660000) } });

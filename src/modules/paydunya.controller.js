@@ -1,8 +1,10 @@
+import { offerFor, pendingInvoice, planLabel, saveInvoice, settleMembership } from './memberships/service.js'
+import { channelOf, closedStatuses, engagedPayment, lockParcel, parcelAmount, requireOpen, requirePayer } from './parcels/payment.js'
 import { createHash } from 'node:crypto'
 import { prisma } from '../config/prisma.js'
 import { env } from '../config/env.js'
 import { ok, fail } from '../utils/api-response.js'
-import { ValidationError, ForbiddenError, NotFoundError, normalizeError } from '../utils/errors.js'
+import { ValidationError, ForbiddenError, NotFoundError, ConflictError, normalizeError } from '../utils/errors.js'
 import { sendNotificationEmail, sendNotificationSms, isBrevoConfigured } from '../utils/brevo.js'
 import { calculateCommission, getCfaPerPoint, repayDebtFromPoints, repayDebtFromWallet } from '../utils/commission.js'
 import {
@@ -40,31 +42,12 @@ function number(val, fallback = 0) {
 }
 
 async function getPaydunyaConfig() {
-  if (env.PAYDUNYA_MASTER_KEY && env.PAYDUNYA_PRIVATE_KEY && env.PAYDUNYA_TOKEN) {
-    return {
-      masterKey: env.PAYDUNYA_MASTER_KEY,
-      privateKey: env.PAYDUNYA_PRIVATE_KEY,
-      token: env.PAYDUNYA_TOKEN,
-      mode: env.PAYDUNYA_MODE || 'test'
-    }
-  }
-
-  const rows = await prisma.systemConfig.findMany({
-    where: { key: { startsWith: 'paydunya.' } }
-  })
-  const cfg = {}
-  for (const row of rows) cfg[row.key] = row.value
-
-  if (cfg['paydunya.masterKey'] && cfg['paydunya.privateKey'] && cfg['paydunya.token']) {
-    return {
-      masterKey: cfg['paydunya.masterKey'],
-      privateKey: cfg['paydunya.privateKey'],
-      token: cfg['paydunya.token'],
-      mode: cfg['paydunya.mode'] || 'test'
-    }
-  }
-
-  return null
+  // Création, confirmation et vérification IPN doivent toutes utiliser les
+  // mêmes identifiants que le client PayDunya, y compris après une rotation.
+  // Lire la configuration à jour avant le contrôle d’accès, même si le
+  // cache a été rempli avant l’activation de PayDunya par l’administrateur.
+  const config = await loadPaydunyaConfig(true)
+  return config.masterKey && config.privateKey && config.token ? config : null
 }
 
 async function creditScore(tx, userId, points, token) {
@@ -92,7 +75,7 @@ async function creditScore(tx, userId, points, token) {
   })
 }
 
-async function creditWallet(tx, userId, amount, token) {
+async function creditWallet(tx, userId, amount, token, type) {
   // 1. Crédit intégral sur le solde (la dette est réglée ensuite depuis le solde).
   const wallet = await tx.wallet.upsert({
     where: { userId },
@@ -119,19 +102,18 @@ async function creditWallet(tx, userId, amount, token) {
   await tx.notification.create({
     data: {
       userId,
-      type: 'wallet_recharged',
-      title: 'Portefeuille recharge',
-      body: `${netAmount} FCFA ont ete ajoutes a votre portefeuille via PayDunya.`,
+      type: type === 'commission_debt' ? 'commission_paid' : 'wallet_recharged',
+      title: type === 'commission_debt' ? 'Paiement de commission reçu' : 'Portefeuille rechargé',
+      body: type === 'commission_debt'
+        ? repayment.debtRepaid + ' FCFA de commissions réglées par PayDunya.' +
+          (netAmount > 0 ? ' Surplus crédité au portefeuille · ' + netAmount + ' FCFA.' : '')
+        : netAmount + ' FCFA ajoutés au portefeuille via PayDunya.',
       data: { amount: netAmount, requested: amount, debtRepaid: repayment.debtRepaid, token, source: 'paydunya' }
     }
   })
 }
 
-async function sendNotification(userId, type, title, body, data = {}) {
-  await prisma.notification.create({
-    data: { userId, type, title, body, data }
-  });
-
+async function sendExternalNotification({ userId, type, title, body }) {
   if (isBrevoConfigured()) {
     const user = await prisma.user.findUnique({
       where: { id: userId },
@@ -150,7 +132,7 @@ async function sendNotification(userId, type, title, body, data = {}) {
 }
 
 async function creditDriverForParcel(tx, parcel, token) {
-  const parcelPrice = Number(parcel.price || parcel.totalAmount || 0)
+  const parcelPrice = parcelAmount(parcel)
   if (!parcelPrice || !parcel.assignedDriverId) return
 
   const commission = await calculateCommission(parcelPrice)
@@ -207,13 +189,12 @@ export const createPaydunyaPayment = handle('paydunya.create', async (req, res) 
 
   const { type, parcelId, points, amount: rawAmount, debtId } = req.body
   const paymentType = type || 'parcel'
-  if (!['parcel', 'score', 'wallet', 'penalty_debt'].includes(paymentType)) {
-    throw new ValidationError([{ path: 'body.type', message: 'Type invalide (parcel, score, wallet, penalty_debt)' }])
+  if (!['parcel', 'score', 'wallet', 'penalty_debt', 'commission_debt', 'membership'].includes(paymentType)) {
+    throw new ValidationError([{ path: 'body.type', message: 'Type de paiement invalide' }])
   }
 
   let amount
   let description = ''
-  let redirectPath = '/client/colis'
   // Métadonnées renvoyées telles quelles par PayDunya (confirm + IPN) : servent à
   // rattacher le paiement à l'utilisateur/colis et à la réconciliation.
   const customData = {
@@ -223,26 +204,35 @@ export const createPaydunyaPayment = handle('paydunya.create', async (req, res) 
     initiatedAt: new Date().toISOString()
   }
 
-  if (paymentType === 'parcel') {
+  let offer
+  if (paymentType === 'membership') {
+    offer = await offerFor(req.user, req.body)
+    const pending = await pendingInvoice(req.user.id, offer)
+    if (pending) return ok(res, { data: pending })
+    amount = offer.priceXof
+    customData.plan = offer.code
+    customData.expectedAmount = amount
+    description = planLabel(offer.code) + ' · ' + offer.durationDays + ' jours'
+  } else if (paymentType === 'parcel') {
     if (!parcelId) throw new ValidationError([{ path: 'body.parcelId', message: 'Colis requis' }])
-    const parcel = await prisma.parcel.findUnique({ where: { id: parcelId } })
-    if (!parcel) throw new ValidationError([{ path: 'body.parcelId', message: 'Colis introuvable' }])
-    if (parcel.paymentStatus === 'completed') {
-      throw new ValidationError([{ path: 'body.parcelId', message: 'Ce colis est deja paye' }])
-    }
-    // Le montant exigé est celui du colis, recalculé côté serveur : le montant
-    // envoyé par le client n'est jamais la source de vérité du paiement.
-    amount = Number(parcel.totalAmount ?? parcel.price ?? 0)
+    const parcel = await prisma.$transaction(async tx => {
+      const current = await lockParcel(tx, parcelId)
+      requirePayer(current, req.user)
+      await requireOpen(tx, current)
+      if (channelOf(current) !== 'platform') throw new ConflictError('Choisissez PayDunya sur le colis avant de payer.')
+      if (!current.assignedDriverId) throw new ConflictError('Attendez la confirmation du chauffeur.')
+      return current
+    })
+    amount = parcelAmount(parcel)
     if (!(amount > 0)) {
       throw new ValidationError([{ path: 'body.parcelId', message: 'Montant du colis invalide' }])
     }
     customData.parcelId = parcelId
     customData.expectedAmount = amount
     description = `Paiement colis ${parcel.trackingNumber}`
-    redirectPath = '/client/colis'
   } else if (paymentType === 'score') {
     const pts = number(points || 0)
-    if (!(pts > 0)) throw new ValidationError([{ path: 'body.points', message: 'Points invalides' }])
+    if (!Number.isSafeInteger(pts) || pts <= 0) throw new ValidationError([{ path: 'body.points', message: 'Points invalides' }])
     // Le prix des points est calculé côté serveur (config `score.cfaPerPoint`) :
     // jamais à partir d'un montant fourni par le client.
     const cfaPerPoint = await getCfaPerPoint(prisma)
@@ -250,13 +240,22 @@ export const createPaydunyaPayment = handle('paydunya.create', async (req, res) 
     customData.points = pts
     customData.expectedAmount = amount
     description = `Achat de ${pts} points`
-    redirectPath = '/driver/points'
+  } else if (paymentType === 'commission_debt') {
+    if (req.user.role !== 'driver') throw new ForbiddenError()
+    const wallet = await prisma.wallet.findUnique({ where: { userId: req.user.id } })
+    const due = Number(wallet?.commissionDebt ?? 0)
+    if (due <= 0) throw new ConflictError('Aucune commission à régler.')
+    amount = rawAmount == null ? due : Number(rawAmount)
+    if (!Number.isSafeInteger(amount) || amount <= 0 || amount > due) {
+      throw new ValidationError([], 'Le montant doit être compris entre 1 FCFA et la dette restante.')
+    }
+    customData.expectedAmount = amount
+    description = 'Règlement des commissions chauffeur'
   } else if (paymentType === 'wallet') {
     const amt = number(rawAmount)
-    if (!(amt > 0)) throw new ValidationError([{ path: 'body.amount', message: 'Montant invalide' }])
+    if (!Number.isSafeInteger(amt) || amt <= 0) throw new ValidationError([{ path: 'body.amount', message: 'Montant invalide' }])
     amount = amt
     description = `Recharge portefeuille ${amt} FCFA`
-    redirectPath = '/driver/revenus'
   } else if (paymentType === 'penalty_debt') {
     if (!debtId) throw new ValidationError([{ path: 'body.debtId', message: 'Dette requise' }])
     const debt = await prisma.clientPenaltyDebt.findUnique({ where: { id: debtId } })
@@ -277,7 +276,6 @@ export const createPaydunyaPayment = handle('paydunya.create', async (req, res) 
     customData.debtId = debtId
     customData.expectedAmount = amount
     description = `Règlement pénalité d'annulation ${debt.reference} (${amount} FCFA)`
-    redirectPath = '/client/colis'
   }
 
   // Lu depuis SystemConfig (`paydunya.minAmount`), avec repli sur `.env`.
@@ -290,18 +288,20 @@ export const createPaydunyaPayment = handle('paydunya.create', async (req, res) 
   const user = await prisma.user.findUnique({ where: { id: req.user.id } })
   const baseUrl = env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`
 
-  const result = await paydunyaCreateInvoice({
+  let result = await paydunyaCreateInvoice({
     amount,
     description,
     customerName: user?.fullName || req.user.fullName,
     customerEmail: user?.email || null,
     customerPhone: user?.phone || req.user.phone,
     returnUrl: `${baseUrl}/api/v1/payments/paydunya/return`,
-    cancelUrl: `${baseUrl}/api/v1/payments/paydunya/cancel`,
+    cancelUrl: `${baseUrl}/api/v1/payments/paydunya/cancel` +
+      (paymentType === 'parcel' ? '?parcelId=' + encodeURIComponent(parcelId) : '?type=' + paymentType + (offer ? '&plan=' + offer.code : '')),
     callbackUrl: `${baseUrl}/api/v1/payments/paydunya/ipn`,
     customData
   })
 
+  if (offer) result = await saveInvoice(req.user.id, offer, result)
   return ok(res, {
     status: 201,
     message: 'Facture PayDunya creee',
@@ -322,7 +322,9 @@ export const confirmPaydunyaPayment = handle('paydunya.confirm', async (req, res
   if (!token) throw new ValidationError([{ path: 'token', message: 'Token requis' }])
 
   const result = await paydunyaConfirmInvoice(token)
-  if (result.status === 'completed') await processCompletedPayment(result, token, req.log)
+  const payerId = (result.raw?.custom_data || result.customData)?.userId
+  if (payerId && payerId !== req.user.id) throw new ForbiddenError()
+  if (result.status === 'completed') result.status = await processCompletedPayment(result, token, req.log)
 
   return ok(res, {
     message: 'Statut paiement',
@@ -344,7 +346,18 @@ export const paydunyaIpn = handle('paydunya.ipn', async (req, res) => {
   }
 
   if (data.status === 'completed') {
-    await processCompletedPayment(data, data.invoice?.token || '', req.log)
+    const token = data.invoice?.token || ''
+    // Pour les droits payants, relire la facture auprès de PayDunya. Une
+    // notification ou une URL de retour seule ne peut pas activer un compte.
+    if (data.custom_data?.type === 'membership' ||
+        (token && await prisma.membershipInvoice.findUnique({ where: { token }, select: { token: true } }))) {
+      if (!token) throw new ValidationError([], 'Référence de paiement manquante.')
+      const verified = await paydunyaConfirmInvoice(token)
+      if (verified.status === 'completed' && verified.customData?.type === 'membership')
+        await processCompletedPayment(verified, token, req.log)
+    } else {
+      await processCompletedPayment(data, token, req.log)
+    }
   }
 
   return ok(res, { message: 'IPN recu' })
@@ -368,37 +381,67 @@ export async function processCompletedPayment(result, token, reqLogger) {
   const type = cd.type || 'parcel'
   const paidAmount = Math.round(Number(raw.invoice?.total_amount ?? raw.total_amount ?? result.amount ?? 0))
   const userId = cd.userId
+  const exactAmount = Number(raw.invoice?.total_amount ?? raw.total_amount ?? result.amount)
+  if (type === 'membership' && (result.status !== 'completed' || !Number.isSafeInteger(exactAmount) ||
+      (raw.invoice?.currency && raw.invoice.currency !== 'XOF'))) return 'failed'
 
+  if (!Number.isFinite(paidAmount) || paidAmount <= 0 || (type === 'parcel' && !cd.parcelId)) return 'failed'
   if (!token) {
     reqLogger?.warn?.({ type }, 'PayDunya: token manquant, complétion ignorée')
-    return
+    return 'failed'
   }
   if (!userId) {
     reqLogger?.warn?.({ type }, 'PayDunya: userId manquant dans custom_data, complétion ignorée')
-    return
+    return 'failed'
   }
 
   // Chemin rapide d'idempotence (lecture seule). La garantie réelle vient de la
   // contrainte unique sur `Payment.transactionId` posée dans la transaction.
   const existing = await prisma.payment.findUnique({ where: { transactionId: token } })
-  if (existing) {
-    reqLogger?.warn?.({ token }, 'PayDunya: duplicate completion ignored')
-    return
-  }
+  if (existing) return existing.status
 
   try {
-    await prisma.$transaction(async (tx) => {
+    // Émettre les alertes externes uniquement après validation de la
+    // transaction, y compris lorsqu'un IPN et un retour navigateur coïncident.
+    let notification
+    const outcome = await prisma.$transaction(async (tx) => {
       // Sous-paiement : vérifié AVANT toute écriture, pour chaque flux dont le
       // montant attendu est connu côté serveur. Un montant insuffisant rejette
       // l'opération entière : aucun crédit, aucun statut « payé ».
       if (type === 'parcel' && cd.parcelId) {
-        const parcel = await tx.parcel.findUnique({ where: { id: cd.parcelId } })
-        if (!parcel) throw new NotFoundError('Colis introuvable')
-        const expected = Number(parcel.totalAmount ?? parcel.price ?? 0)
+        const parcel = await lockParcel(tx, cd.parcelId)
+        // Le verrou peut avoir attendu un IPN concurrent du même jeton.
+        const replay = await tx.payment.findUnique({ where: { transactionId: token } })
+        if (replay) return replay.status
+        const expected = parcelAmount(parcel)
+        const changed = (parcel.paymentChannel || parcel.paymentMethod) && channelOf(parcel) !== 'platform'
+        if (changed || parcel.senderId !== userId || parcel.status === 'cancelled' || parcel.cashCollectedAt ||
+            closedStatuses.includes(parcel.paymentStatus) || await engagedPayment(tx, parcel)) {
+          // Une facture PayDunya ouverte avant le passage au cash peut encore
+          // être payée. Conserver la trace pour rapprochement sans recréditer
+          // la course ni modifier un encaissement en cours de validation.
+          const payment = await tx.payment.create({ data: {
+            userId, amount: paidAmount, currency: 'XOF', transactionId: token,
+            method: 'paydunya', status: 'processing',
+            metadata: { source: 'paydunya', type, parcelId: parcel.id, reconciliation: true }
+          } })
+          if (changed && !closedStatuses.includes(parcel.paymentStatus) && parcel.status !== 'cancelled') {
+            await tx.parcel.update({ where: { id: parcel.id }, data: { paymentStatus: 'processing' } })
+          }
+          const staff = await tx.user.findMany({ where: { role: { in: ['super_admin', 'support'] }, status: 'active' }, select: { id: true } })
+          await tx.notification.createMany({ data: [...staff, { id: userId }].map(person => ({
+            userId: person.id, type: 'payment_reconciliation', title: 'Paiement PayDunya à vérifier',
+            body: 'Colis ' + parcel.trackingNumber + ' · règlement reçu après un changement. Ne payez pas à nouveau.',
+            data: { parcelId: parcel.id, paymentId: payment.id }, priority: 'high'
+          })) })
+          return 'processing'
+        }
         if (expected > 0 && paidAmount < expected) {
           reqLogger?.warn?.({ parcelId: cd.parcelId, paidAmount, expected }, 'PayDunya: sous-paiement colis rejeté')
           throw underpaymentError()
         }
+      } else if (type === 'commission_debt') {
+        if (!(Number(cd.expectedAmount) > 0) || paidAmount < Number(cd.expectedAmount)) throw underpaymentError()
       } else if (type === 'score' && cd.points) {
         const cfaPerPoint = await getCfaPerPoint(tx)
         const expected = Math.round(Number(cd.points) * cfaPerPoint)
@@ -431,19 +474,27 @@ export async function processCompletedPayment(result, token, reqLogger) {
           parcelId: type === 'parcel' ? cd.parcelId || null : null,
           amount: paidAmount,
           currency: 'XOF',
-          method: 'card',
+          method: 'paydunya',
           status: 'completed',
           transactionId: token,
           completedAt: new Date(),
-          metadata: { source: 'paydunya', token, type, ...(cd.debtId ? { debtId: cd.debtId } : {}) }
+          metadata: { source: 'paydunya', token, type, ...(type === 'membership' ? { plan: cd.plan } : {}), ...(cd.debtId ? { debtId: cd.debtId } : {}) }
         }
       })
 
-      if (type === 'parcel' && cd.parcelId) {
+      if (type === 'membership') {
+        notification = await settleMembership(tx, token, cd, exactAmount)
+      } else if (type === 'parcel' && cd.parcelId) {
         const parcel = await tx.parcel.findUnique({ where: { id: cd.parcelId } })
-        await tx.parcel.updateMany({ where: { id: cd.parcelId }, data: { paymentStatus: 'completed' } })
-        await sendNotification(userId, 'payment_completed', 'Paiement confirme',
-          `Votre paiement de ${paidAmount} FCFA pour le colis a ete confirme.`, { parcelId: cd.parcelId, amount: paidAmount, token })
+        await tx.parcel.update({ where: { id: cd.parcelId }, data: {
+          paymentStatus: 'completed', paymentMethod: 'paydunya', paymentChannel: 'platform',
+          cashCollectionPoint: null, cashCollectedAt: null, cashCollectedAmount: null
+        } })
+        notification = await tx.notification.create({ data: {
+          userId, parcelId: parcel.id, type: 'payment_completed', title: 'Paiement confirmé',
+          body: 'Paiement PayDunya de ' + paidAmount + ' FCFA confirmé pour le colis ' + parcel.trackingNumber + '.',
+          data: { parcelId: parcel.id, amount: paidAmount }
+        } })
 
         if (parcel.status === 'delivered' && parcel.assignedDriverId) {
           await creditDriverForParcel(tx, parcel, token)
@@ -452,10 +503,10 @@ export async function processCompletedPayment(result, token, reqLogger) {
       } else if (type === 'score' && cd.points) {
         await creditScore(tx, userId, Number(cd.points), token)
         reqLogger?.info?.({ userId, points: cd.points }, 'PayDunya: score credited')
-      } else if (type === 'wallet') {
-        // Top-up libre : le wallet crédite le montant réellement payé, il n'y a
-        // donc pas de « montant attendu » supérieur à vérifier.
-        await creditWallet(tx, userId, paidAmount, token)
+      } else if (type === 'wallet' || type === 'commission_debt') {
+        // Même journal PayDunya pour les commissions et les recharges. Si la
+        // dette a baissé entre-temps, le surplus reste au chauffeur.
+        await creditWallet(tx, userId, paidAmount, token, type)
         reqLogger?.info?.({ userId, amount: paidAmount }, 'PayDunya: wallet credited')
       } else if (type === 'penalty_debt' && cd.debtId) {
         // Règlement partiel ou intégral de la pénalité client : aucune commission
@@ -481,34 +532,44 @@ export async function processCompletedPayment(result, token, reqLogger) {
           data: { status: finalStatus, settledAt: finalStatus === 'paid' ? new Date() : null }
         })
 
-        await sendNotification(userId, 'client_penalty_debt_paid',
-          finalStatus === 'paid' ? 'Pénalité réglée' : 'Paiement partiel reçu',
-          finalStatus === 'paid'
+        notification = await tx.notification.create({ data: {
+          userId, type: 'client_penalty_debt_paid',
+          title: finalStatus === 'paid' ? 'Pénalité réglée' : 'Paiement partiel reçu',
+          body: finalStatus === 'paid'
             ? `Votre pénalité de ${applyAmount} FCFA a été réglée.`
             : `Un paiement de ${applyAmount} FCFA a été appliqué. Reste ${nextRemaining} FCFA.`,
-          { debtId: cd.debtId, amount: applyAmount, remaining: nextRemaining, token })
+          data: { debtId: cd.debtId, amount: applyAmount, remaining: nextRemaining, token }
+        } })
         reqLogger?.info?.({ userId, debtId: cd.debtId, amount: applyAmount, remaining: nextRemaining }, 'PayDunya: penalty debt settled (partial or full)')
       } else {
-        reqLogger?.warn?.({ type, cd }, 'PayDunya: unknown payment type or missing data')
+        throw new ValidationError([], 'Facture incomplète.')
       }
+      return 'completed'
     })
+    if (notification) {
+      sendExternalNotification(notification).catch(error => {
+        reqLogger?.warn?.({ error, userId, type }, 'PayDunya: notification externe indisponible')
+      })
+    }
+    return outcome
   } catch (err) {
     if (err?.code === 'P2002') {
-      reqLogger?.warn?.({ token }, 'PayDunya: doublon concurrent ignoré')
-      return
+      const concurrent = await prisma.payment.findUnique({ where: { transactionId: token } })
+      if (concurrent) return concurrent.status
+      throw err
     }
     if (err?.code === 'PAYDUNYA_UNDERPAYMENT') {
       // Sous-paiement : rien n'est crédité, aucune écriture persistée. Le rejeu
       // de la même transaction échouera de nouveau sans crédit.
-      return
+      return 'failed'
     }
     if (err?.code === 'DEBT_ALREADY_SETTLED') {
       // Dette déjà réglée par un autre règlement concurrent : le paiement en
       // double est annulé (rollback), aucun double règlement n'est persisté.
-      reqLogger?.warn?.({ token }, 'PayDunya: dette déjà réglée, règlement ignoré')
-      return
+      reqLogger?.warn?.({ type }, 'PayDunya: dette déjà réglée, règlement ignoré')
+      return 'failed'
     }
-    reqLogger?.error?.({ err, type, token }, 'PayDunya: processCompletedPayment failed')
+    throw err
   }
 }
 
@@ -524,15 +585,24 @@ export const paydunyaReturn = handle('paydunya.return', async (req, res) => {
     const result = await paydunyaConfirmInvoice(token)
     const cd = result.raw?.custom_data || result.customData || {}
     const type = cd.type || 'parcel'
+    const redirectPath = type === 'membership'
+      ? (cd.plan === 'driver' ? '/driver/parametres' : '/client/professionnel')
+      : type === 'commission_debt' ? '/driver/dettes'
+      : ['score', 'wallet'].includes(type) ? '/driver/points' : '/client/colis'
 
+    if (type === 'membership' && result.status !== 'completed') return res.redirect(frontUrl + redirectPath + '?payment=pending')
     if (result.status === 'completed') {
-      await processCompletedPayment(result, token, req.log)
+      const status = await processCompletedPayment(result, token, req.log)
+      if (status !== 'completed') {
+        const path = type === 'parcel' && cd.parcelId ? '/client/colis/' + encodeURIComponent(cd.parcelId) : redirectPath
+        return res.redirect(frontUrl + path + '?payment=pending')
+      }
 
       if (type === 'parcel' && cd.parcelId) {
         return res.redirect(`${frontUrl}/client/colis/${cd.parcelId}?payment=success`)
       }
-      const paths = { score: '/driver/points', wallet: '/driver/points' }
-      return res.redirect(`${frontUrl}${paths[type] || '/client/colis'}?payment=success&token=${token}`)
+      if (type === 'membership') return res.redirect(frontUrl + redirectPath + '?payment=success')
+      return res.redirect(`${frontUrl}${redirectPath}?payment=success&token=${encodeURIComponent(token)}`)
     }
   } catch (err) {
     req.log?.error?.({ err, token }, 'PayDunya return: confirm failed')
@@ -541,10 +611,15 @@ export const paydunyaReturn = handle('paydunya.return', async (req, res) => {
   return res.redirect(`${frontUrl}/client/colis?payment=pending&token=${token}`)
 })
 
-export const paydunyaCancel = (_req, res) => {
-  const frontUrl = env.WEB_APP_URL
-  return res.redirect(`${frontUrl}/client/colis?payment=cancelled`)
-}
+export const paydunyaCancel = handle('paydunya.cancel', async (req, res) => {
+  // Annuler le checkout ne modifie ni le colis ni le statut comptable.
+  const id = String(req.query.parcelId || '')
+  const path = /^[a-f0-9-]{36}$/i.test(id) ? '/client/colis/' + id
+    : req.query.type === 'membership' ? (req.query.plan === 'driver' ? '/driver/parametres' : '/client/professionnel')
+    : req.query.type === 'commission_debt' ? '/driver/dettes'
+    : ['wallet', 'score'].includes(req.query.type) ? '/driver/points' : '/client/colis'
+  return res.redirect(env.WEB_APP_URL + path + '?payment=cancelled')
+})
 
 // --- Callback de déboursement (API PUSH) ---
 // PayDunya notifie le statut final d'un retrait ; `hash` = SHA-512 de la MasterKey.

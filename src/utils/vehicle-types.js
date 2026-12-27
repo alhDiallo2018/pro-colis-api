@@ -2,6 +2,7 @@ import { ValidationError } from './errors.js';
 
 export const VEHICLE_TYPES = Object.freeze([
   { value: 'motorcycle', label: 'Moto (2 roues)', aliases: ['moto', '2 roues', '2roues', 'motorbike', 'scooter'] },
+  { value: 'taxi_brousse', label: 'Taxi-brousse', aliases: ['taxi-brousse', 'taxi brousse', 'sept-places', '7 places'] },
   { value: 'truck', label: 'Camion', aliases: ['camion'] },
   { value: 'van', label: 'Fourgonnette', aliases: ['fourgonnette', 'fourgon'] },
   { value: 'tricycle', label: 'Tricycle', aliases: [] },
@@ -14,7 +15,7 @@ export const VEHICLE_TYPES = Object.freeze([
 export function normalizeVehicleType(value, path = 'body.type') {
   const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
   const type = VEHICLE_TYPES.find(t => t.value === text || t.aliases.includes(text));
-  if (!type) throw new ValidationError([{ path, message: 'Choisissez moto, camion, fourgonnette, tricycle, bus ou GP' }]);
+  if (!type) throw new ValidationError([{ path, message: 'Choisissez moto, taxi-brousse, camion, fourgonnette, tricycle, bus ou GP' }]);
   return type.value;
 }
 

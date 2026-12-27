@@ -1,3 +1,4 @@
+import { membership } from '../modules/memberships/service.js';
 import { activeSubscription } from './business-webhooks.js';
 /**
  * Queue persistante de livraison des webhooks sortants + worker de reprise.
@@ -90,9 +91,9 @@ async function processDelivery(row) {
     // Après suspension ou modification de l'adresse, ne plus remettre d'anciens événements.
     const subscribed = await prisma.apiKey.findFirst({
       where: { ...activeSubscription, keyId: row.partnerKeyId.slice(6), webhookUrl: row.url, webhookSecret: row.secret },
-      select: { id: true }
+      select: { id: true, createdById: true }
     });
-    if (!subscribed) {
+    if (!subscribed || !(await membership(subscribed.createdById, 'business')).active) {
       await prisma.webhookDelivery.update({ where: { id: row.id }, data: { status: 'dead', lastError: 'subscription_disabled' } });
       return;
     }

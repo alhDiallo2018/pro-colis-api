@@ -1,12 +1,12 @@
 import ExcelJS from "exceljs";
-import { unzipSync } from "fflate";
+import { unzipSync, zipSync } from "fflate";
 import { randomUUID } from "node:crypto";
 import { ValidationError } from "../../utils/errors.js";
 const invalid = (message) => {
   throw new ValidationError([], message);
 };
 
-export function csvRows(text) {
+export function csvRows(text, limit = 50) {
   const clean = text.replace(/^\uFEFF/, "");
   const first = clean.split(/\r?\n/)[0];
   const separator = first.includes(";")
@@ -33,8 +33,8 @@ export function csvRows(text) {
         row = [];
       }
     } else if (char !== "\r" || quoted) cell += char;
-    if (rows.length > 51 || row.length > 10 || cell.length > 3000)
-      invalid("Fichier trop grand : 50 colis et 10 colonnes maximum");
+    if (rows.length > limit + 1 || row.length > 10 || cell.length > 3000)
+      invalid("Fichier trop grand. Maximum " + limit + " lignes et 10 colonnes.");
   }
   if (quoted) invalid("Guillemet non fermé dans le CSV");
   if (cell || row.length) {
@@ -43,9 +43,9 @@ export function csvRows(text) {
   }
   return rows.filter((r) => r.some(Boolean));
 }
-export async function importPreview(buffer, filename) {
+export async function readRows(buffer, filename, limit = 50) {
   let rows;
-  if (/\.csv$/i.test(filename)) rows = csvRows(buffer.toString("utf8"));
+  if (/\.csv$/i.test(filename)) rows = csvRows(buffer.toString("utf8"), limit);
   else if (/\.xlsx$/i.test(filename)) {
     // Contrôle avant décompression : un petit ZIP peut cacher un volume énorme.
     let total = 0,
@@ -66,12 +66,32 @@ export async function importPreview(buffer, filename) {
       },
     });
     const book = new ExcelJS.Workbook();
+    // ExcelJS ne reconnaît pas les balises SpreadsheetML préfixées par x:
+    // de certains exporteurs Excel. Normaliser uniquement ces balises dans
+    // la copie de lecture, après les contrôles de taille et de sécurité.
+    const entries = unzipSync(buffer);
+    const namespace = 'xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"';
+    if (Buffer.from(entries["xl/workbook.xml"] ?? []).toString().includes(namespace)) {
+      for (const [name, bytes] of Object.entries(entries)) {
+        // Les filtres de tableau peuvent être liés par un chemin absolu.
+        // Le lecteur de relations de feuille attend son équivalent relatif.
+        if (name.startsWith("xl/worksheets/_rels/") && name.endsWith(".rels")) {
+          entries[name] = Buffer.from(Buffer.from(bytes).toString().replaceAll('Target="/xl/tables/', 'Target="../tables/'));
+        }
+        if (!name.startsWith("xl/") || !name.endsWith(".xml")) continue;
+        const xml = Buffer.from(bytes).toString();
+        if (xml.includes(namespace)) entries[name] = Buffer.from(
+          xml.replace(namespace, namespace.replace("xmlns:x", "xmlns")).replace(/<(\/?)(?:x:)/g, "<$1")
+        );
+      }
+      buffer = Buffer.from(zipSync(entries, { level: 0 }));
+    }
     await book.xlsx.load(buffer);
     if (book.worksheets.length !== 1)
       invalid("Conservez une seule feuille dans le classeur");
     const sheet = book.worksheets[0];
-    if (sheet.rowCount > 51 || sheet.columnCount > 10)
-      invalid("50 colis et 10 colonnes maximum");
+    if (sheet.rowCount > limit + 1 || sheet.columnCount > 10)
+      invalid(limit + " lignes et 10 colonnes maximum.");
     rows = [];
     sheet.eachRow((row) => {
       const values = [];
@@ -86,9 +106,20 @@ export async function importPreview(buffer, filename) {
     invalid(
       "Formats acceptés : CSV et XLSX. Convertissez les anciens fichiers XLS.",
     );
-  if (rows.length < 2 || rows.length > 51)
-    invalid("Le fichier doit contenir un en-tête puis 1 à 50 colis");
+  return rows.filter(row => row.some(Boolean));
+}
+
+export async function importPreview(buffer, filename, bulk = false) {
+  const limit = bulk ? 200 : 50;
+  const rows = await readRows(buffer, filename, limit);
+  // Conserver le CSV historique sans en-tête de l'import direct. On ne
+  // reconnaît une première ligne de données que si elle porte un téléphone.
+  const legacy = bulk && /\.csv$/i.test(filename) && /^\+?[\d ()-]{8,30}$/.test(rows[0]?.[1] ?? "");
+  if (legacy) rows.unshift(["Nom", "Téléphone", "Description", "Poids", "Adresse", "Email"]);
+  if (rows.length < 2 || rows.length > limit + 1)
+    invalid("Le fichier doit contenir un en-tête puis 1 à " + limit + " colis");
   const aliases = {
+    destinataire: "receiverName",
     nom: "receiverName",
     name: "receiverName",
     receivername: "receiverName",
@@ -97,8 +128,11 @@ export async function importPreview(buffer, filename) {
     receiverphone: "receiverPhone",
     description: "description",
     poids: "weight",
+    weightkg: "weight",
     weight: "weight",
     adresse: "receiverAddress",
+    receiveraddress: "receiverAddress",
+    receiveremail: "receiverEmail",
     address: "receiverAddress",
     email: "receiverEmail",
   };
@@ -130,11 +164,10 @@ export async function importPreview(buffer, filename) {
     const reasons = [];
     if (!data.receiverName || data.receiverName.length > 100)
       reasons.push("nom requis (100 caractères maximum)");
-    if (
-      !data.receiverPhone ||
-      data.receiverPhone.length < 8 ||
-      data.receiverPhone.length > 30
-    )
+    // Accepter les séparateurs courants, refuser les lettres et les
+    // téléphones convertis en notation scientifique par un tableur.
+    const phone = data.receiverPhone.replace(/[\s().-]/g, "");
+    if (!/^\+?\d{8,15}$/.test(phone) || data.receiverPhone.length > 30)
       reasons.push("téléphone invalide");
     if (!data.description || data.description.length > 2000)
       reasons.push("description requise (2000 caractères maximum)");
@@ -142,15 +175,16 @@ export async function importPreview(buffer, filename) {
       reasons.push("poids positif requis");
     if (
       data.receiverEmail &&
-      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.receiverEmail)
+      (data.receiverEmail.length > 200 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.receiverEmail))
     )
       reasons.push("email invalide");
     if (data.receiverAddress?.length > 500) reasons.push("adresse trop longue");
     if (reasons.length)
-      errors.push({ line: index + 2, message: reasons.join(", ") });
+      errors.push({ line: index + (legacy ? 1 : 2), message: reasons.join(", ") });
     else
       drafts.push({
         id: randomUUID(),
+        ...(bulk && { line: index + (legacy ? 1 : 2) }),
         label: data.receiverName,
         data: { ...data, weight },
       });

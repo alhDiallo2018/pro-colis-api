@@ -1,20 +1,20 @@
 import { z } from 'zod';
 
+const requiredAndroidBuild = 20;
 const versionCode = z.coerce.number().int().min(0).max(2100000000);
 const boolean = z.enum(['true', 'false']).transform(value => value === 'true');
 
 export const appUpdateEnvShape = {
-  MOBILE_ANDROID_UPDATE_ENABLED: boolean.default('false'),
+  MOBILE_ANDROID_UPDATE_ENABLED: boolean.default('true'),
   // La version lisible sert uniquement a l'affichage. Seul versionCode ordonne
   // les APK Android, meme si le nom commercial change de format.
-  MOBILE_ANDROID_LATEST_VERSION: z.string().trim().min(1).max(64).default('1.2.2'),
-  MOBILE_ANDROID_LATEST_VERSION_CODE: versionCode.default(19),
-  // Le minimum reste volontairement sous `latest` : avec UPDATE_ENABLED=false
-  // (defaut) la politique n'est pas appliquee, et si Ops l'active sans
-  // repositionner le minimum, les 1.1.x conservent l'acces.
-  MOBILE_ANDROID_MIN_VERSION_CODE: versionCode.default(19),
-  MOBILE_ANDROID_RELEASE_NOTES_FR: z.string().trim().max(4000).default(''),
-  MOBILE_ANDROID_RELEASE_NOTES_EN: z.string().trim().max(4000).default(''),
+  MOBILE_ANDROID_LATEST_VERSION: z.string().trim().min(1).max(64).default('1.2.3'),
+  // Le même code pour la dernière version et le minimum rend la mise à jour
+  // obligatoire. Les valeurs explicites du déploiement restent prioritaires.
+  MOBILE_ANDROID_LATEST_VERSION_CODE: versionCode.default(requiredAndroidBuild),
+  MOBILE_ANDROID_MIN_VERSION_CODE: versionCode.default(requiredAndroidBuild),
+  MOBILE_ANDROID_RELEASE_NOTES_FR: z.string().trim().max(4000).default('Abonnements professionnels, gestion des colis, paiements et documents chauffeur. Mise à jour obligatoire.'),
+  MOBILE_ANDROID_RELEASE_NOTES_EN: z.string().trim().max(4000).default('Professional subscriptions, parcel management, payments and driver documents. This update is required.'),
   MOBILE_ANDROID_REMIND_AFTER_HOURS: z.coerce.number().int().min(1).max(720).default(24),
   MOBILE_ANDROID_UPDATE_URL: z.string().url().refine(value => {
     try {

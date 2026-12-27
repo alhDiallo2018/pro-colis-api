@@ -1,17 +1,17 @@
-import request from "supertest";
+import { localHttp } from "./local-http.js";
 import { randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
 import path from "node:path";
 import ExcelJS from "exceljs";
-import { app } from "../src/app.js";
 import { prisma } from "../src/config/prisma.js";
 import { env } from "../src/config/env.js";
 import { registerPublic, registerStaff, cleanupUsers } from "./helpers.js";
 import { importPreview } from "../src/modules/experience/imports.js";
+const http = localHttp();
 const actors = [];
 let zone, staff, parcelId;
 const call = (actor, method, url, body) =>
-  request(app)
+  http
     [method](`/api/v1${url}`)
     .set("Authorization", `Bearer ${actor.token}`)
     .send(body);
@@ -131,7 +131,7 @@ test("un brouillon ne peut être publié deux fois, même avec des clés différ
 test("une pièce jointe rejouée conserve son URL et reste privée au propriétaire", async () => {
   const key = randomUUID();
   const upload = (actor, data = "test-image") =>
-    request(app)
+    http
       .post("/api/v1/upload")
       .set("Authorization", `Bearer ${actor.token}`)
       .field("parcelId", parcelId)
@@ -181,7 +181,7 @@ test("carnet isolé et ajout idempotent", async () => {
 test("import CSV/Excel vérifié, erreurs par ligne et aucune publication implicite", async () => {
   const csv =
     'nom;telephone;description;poids\nAwa;+221770000000;"Documents; originaux";1,5';
-  const preview = await request(app)
+  const preview = await http
     .post("/api/v1/experience/imports/preview")
     .set("Authorization", `Bearer ${actors[0].token}`)
     .attach("file", Buffer.from(csv), "colis.csv");
@@ -227,12 +227,15 @@ test("réclamation jointe au fil et notification unique au changement de statut"
   expect(complaint.status).toBe(200);
   const ticket = complaint.body.complaint;
   const mine = await call(actors[0], "get", "/support/chat/mine");
+  expect(mine.status).toBe(200);
+  expect(mine.body.conversation).toEqual(expect.objectContaining({ id: expect.any(String) }));
   const id = mine.body.conversation.id;
   const thread = await call(
     actors[0],
     "get",
     `/support/chat/conversations/${id}?ticketId=${ticket.id}`,
   );
+  expect(thread.status).toBe(200);
   expect(thread.body.messages).toHaveLength(1);
   expect(thread.body.messages[0].body).toContain(ticket.reference);
   expect(

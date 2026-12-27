@@ -53,6 +53,14 @@ test('particulier, validation, clés limitées, publication idempotente, suivi e
   await request(app).patch(review).set(staff).send({ status: 'approved', submittedAt }).expect(200);
   await request(app).get(business + 'dashboard').set(client).expect(200);
   await request(app).post(business + 'api-keys').set(client).send({ partnerName: 'refus', webhookUrl: 'https://127.0.0.1' }).expect(422);
+  // Même modèle dans les deux écrans. L'aperçu ne publie aucun colis.
+  const template = new URL('../public/outputs/procolis-imports/colis.xlsx', import.meta.url);
+  for (const mode of ['drafts', 'bulk']) {
+    const preview = await request(app).post(root + 'experience/imports/preview?mode=' + mode)
+      .set(client).attach('file', decodeURIComponent(template.pathname)).expect(200);
+    expect(preview.body.drafts[0].data).toMatchObject({ receiverPhone: '+221770000001', weight: 2.5 });
+    expect(preview.body.drafts).toHaveLength(2);
+  }
   const issue = async opts => (await request(app).post(business + 'api-keys').set(client).send({ partnerName: 'ERP', ...opts }).expect(201)).body.key;
   const reader = await issue({ scopes: ['parcel.read'] });
   const writer = await issue({ scopes: ['parcel.write', 'webhook.receive'], webhookUrl: 'https://example.org/callback' });

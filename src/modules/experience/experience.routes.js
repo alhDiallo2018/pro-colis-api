@@ -1,6 +1,6 @@
 import { requireBusiness } from '../business/business.controller.js';
 import multer from 'multer';
-import { Worker } from 'node:worker_threads';
+import { readImport } from './read-import.js';
 import rateLimit from 'express-rate-limit';
 import { attachComplaint } from '../support/chat.service.js';
 import { once } from '../reliability/idempotency.js';
@@ -206,11 +206,5 @@ const importUpload = multer({storage:multer.memoryStorage(),limits:{fileSize:2*1
 const importLimit = rateLimit({windowMs:60000,limit:10,keyGenerator:req=>req.user.id,standardHeaders:true,legacyHeaders:false});
 experienceRouter.post('/imports/preview', client, requireBusiness, importLimit, (req,res,next)=>importUpload(req,res,error=>error?fail(res,{status:422,code:'INVALID_IMPORT',message:'Fichier limité à 2 Mo'}):next()), handle('experience.import', async req => {
   if(!req.file) throw new ValidationError([], 'Choisissez un fichier CSV ou XLSX');
-  // L'analyse s'exécute hors du serveur HTTP, avec mémoire et durée bornées.
-  return await new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL('./import-worker.js',import.meta.url),{workerData:{buffer:req.file.buffer,filename:req.file.originalname},resourceLimits:{maxOldGenerationSizeMb:96}});
-    const timer=setTimeout(()=>{worker.terminate();reject(new ValidationError([], 'Classeur trop complexe ; exportez une feuille simple en CSV'));},8000);
-    worker.once('message',message=>{clearTimeout(timer);worker.terminate();message.error?reject(new ValidationError([],message.error)):resolve(message.result);});
-    worker.once('error',()=>{clearTimeout(timer);reject(new ValidationError([], 'Impossible de lire ce fichier'));});
-  });
+  return readImport(req.file, req.query.mode === 'bulk' ? 'bulk' : 'drafts');
 }));

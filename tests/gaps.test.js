@@ -102,11 +102,27 @@ describe('gap endpoints (zones, reset-pin, commissions)', () => {
   });
 
   it('estimates the commission for a public amount', async () => {
-    const res = await request(app).post('/api/v1/commissions/estimate').send({ amount: 10000 });
-    expect(res.status).toBe(200);
-    expect(res.body.commission.commission).toBe(500);
-    expect(res.body.commission.netAmount).toBe(9500);
-    expect(res.body.commission.percentage).toBe(5);
+    // L'estimation exige un barème administré. Ne pas dépendre d'un seed
+    // ni d'un autre test et restaurer les barèmes actifs même en cas d'échec.
+    const active = await prisma.commissionConfig.findMany({
+      where: { isActive: true, profile: 'local' }, select: { id: true },
+    });
+    const where = { id: { in: active.map(c => c.id) } };
+    let config;
+    try {
+      await prisma.commissionConfig.updateMany({ where, data: { isActive: false } });
+      config = await prisma.commissionConfig.create({ data: {
+        profile: 'local', percentage: 5, minAmount: 100, maxAmount: 1000, effectiveFrom: new Date(),
+      } });
+      const res = await request(app).post('/api/v1/commissions/estimate').send({ amount: 10000 });
+      expect(res.status).toBe(200);
+      expect(res.body.commission.commission).toBe(500);
+      expect(res.body.commission.netAmount).toBe(9500);
+      expect(res.body.commission.percentage).toBe(5);
+    } finally {
+      if (config) await prisma.commissionConfig.delete({ where: { id: config.id } });
+      await prisma.commissionConfig.updateMany({ where, data: { isActive: true } });
+    }
   });
 
   it('registers a device token (upsert by token)', async () => {

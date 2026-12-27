@@ -1,3 +1,4 @@
+import { membership } from '../modules/memberships/service.js';
 import { activeSubscription } from './business-webhooks.js';
 /**
  * Service de diffusion d'événements colis vers les partenaires e-commerce
@@ -139,7 +140,9 @@ export async function dispatchShipmentEvent({
         where: { ...activeSubscription, createdById: parcel.senderId },
         select: { keyId: true, partnerName: true, webhookUrl: true, webhookSecret: true }
       });
-      for (const sub of subscriptions) eligible.push({ ...sub, keyId: 'owner:' + sub.keyId });
+      // L'accès partenaire prend fin à l'expiration, même pour une clé déjà émise.
+      if (subscriptions.length && (await membership(parcel.senderId, 'business')).active)
+        for (const sub of subscriptions) eligible.push({ ...sub, keyId: 'owner:' + sub.keyId });
     } catch (error) {
       logger.error({ err: error, component: 'shipment-webhook' }, 'Lecture des abonnements impossible');
     }

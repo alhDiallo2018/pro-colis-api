@@ -1,3 +1,4 @@
+import { pickupDeadline, legCapacity } from './pickup.js';
 import { ValidationError, ConflictError } from '../../utils/errors.js';
 const invalid = message => { throw new ValidationError([{ path: 'itinerary', message }]); };
 
@@ -37,7 +38,7 @@ export function segmentFor(ad, parcel, now = Date.now(), checkTime = true) {
   const from = itinerary.stops.findIndex(s => s.zoneId === parcel.departureZoneId);
   const to = itinerary.stops.findIndex(s => s.zoneId === parcel.arrivalZoneId);
   if (from < 0 || to <= from) throw new ConflictError('Le retrait et la remise doivent suivre le sens des arrêts de ce trajet');
-  if (checkTime && new Date(itinerary.stops[from].scheduledAt).getTime() <= now) throw new ConflictError('L’heure de prise en charge à cet arrêt est passée');
+  if (checkTime && !(pickupDeadline(ad, from) > now)) throw new ConflictError('L’heure de prise en charge à cet arrêt est passée');
   if (!(Number(parcel.weight) > 0)) throw new ConflictError('Le poids du colis est requis pour réserver ce trajet');
   return { from, to, pickup: itinerary.stops[from], dropoff: itinerary.stops[to] };
 }
@@ -47,15 +48,9 @@ export function segmentFor(ad, parcel, now = Date.now(), checkTime = true) {
 export function assertSegmentCapacity(ad, parcel, reservations, now = Date.now()) {
   const segment = segmentFor(ad, parcel, now);
   if (!segment) return null;
-  for (let leg = segment.from; leg < segment.to; leg++) {
-    let used = 0;
-    for (const reservation of reservations) {
-      const other = reservation.parcel;
-      if (!other || other.id === parcel.id || ['cancelled', 'delivered'].includes(other.status)) continue;
-      const occupied = segmentFor(ad, other, now, false);
-      if (occupied.from <= leg && leg < occupied.to) used += Number(other.weight);
-    }
-    if (used + Number(parcel.weight) > Number(ad.availableWeight)) throw new ConflictError('Capacité insuffisante sur cette portion du trajet');
+  const remaining = legCapacity(ad, reservations, parcel.id);
+  if (remaining.slice(segment.from, segment.to).some(kg => Number(parcel.weight) > kg)) {
+    throw new ConflictError('Capacité insuffisante sur cette portion du trajet');
   }
   return segment;
 }

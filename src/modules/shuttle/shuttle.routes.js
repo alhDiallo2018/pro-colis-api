@@ -1,3 +1,4 @@
+import { operatorImportRouter } from '../trips/import.routes.js';
 /**
  * Shuttle Operator — CRUD lignes, flotte et horaires.
  *
@@ -22,6 +23,7 @@ shuttleRouter.use(requireRoles('shuttle_operator'));
 shuttleRouter.get('/overview', shuttleController.overview);
 shuttleRouter.get('/live', shuttleController.live);
 
+shuttleRouter.use('/lines/import', operatorImportRouter);
 shuttleRouter.get('/lines', shuttleController.listLines);
 shuttleRouter.post('/lines', shuttleController.createLine);
 shuttleRouter.patch('/lines/:lineId', shuttleController.updateLine);

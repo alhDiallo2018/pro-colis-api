@@ -21,12 +21,12 @@ export const adminReferenceRouter = Router();
 export const publicReferenceRouter = Router();
 
 // Factorisation : chaque entite expose la meme famille de routes.
-function mountAdmin(router, basePath, ctrl) {
+function mountAdmin(router, basePath, ctrl, writers = admin) {
   router.get(basePath, ...admin, ctrl.list);
-  router.post(basePath, ...admin, ctrl.create);
+  router.post(basePath, ...writers, ctrl.create);
   router.get(`${basePath}/:id`, ...admin, ctrl.get);
-  router.put(`${basePath}/:id`, ...admin, ctrl.update);
-  router.delete(`${basePath}/:id`, ...admin, ctrl.remove);
+  router.put(`${basePath}/:id`, ...writers, ctrl.update);
+  router.delete(`${basePath}/:id`, ...writers, ctrl.remove);
 }
 
 function mountPublic(router, basePath, ctrl) {
@@ -34,7 +34,8 @@ function mountPublic(router, basePath, ctrl) {
 }
 
 mountAdmin(adminReferenceRouter, '/vehicle-types', vehicleTypes);
-mountAdmin(adminReferenceRouter, '/document-types', documentTypes);
+// Le référentiel engage la validation de toutes les zones.
+mountAdmin(adminReferenceRouter, '/document-types', documentTypes, [authenticate, requireRoles('super_admin')]);
 mountAdmin(adminReferenceRouter, '/expense-categories', expenseCategories);
 mountAdmin(adminReferenceRouter, '/parcel-categories', parcelCategories);
 mountAdmin(adminReferenceRouter, '/payment-methods', paymentMethods);

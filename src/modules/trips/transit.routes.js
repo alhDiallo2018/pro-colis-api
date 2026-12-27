@@ -22,4 +22,4 @@ transitRouter.get('/lines/:lineId', optionalAuthenticate, transit.getTransitLine
 // Voyages actifs (Advertisement + GPS live) sur une ligne donnée.
 transitRouter.get('/lines/:lineId/live', optionalAuthenticate, transit.listTransitLineLive);
 // Pré-remplissage d'un brouillon d'Advertisement depuis une ligne (chauffeur).
-transitRouter.get('/lines/:lineId/draft', authenticate, requireRoles('driver'), transit.draftFromTransitLine);
+transitRouter.get('/lines/:lineId/draft', authenticate, requireRoles('driver', 'admin', 'super_admin', 'support'), transit.draftFromTransitLine);

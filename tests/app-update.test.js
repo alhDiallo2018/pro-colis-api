@@ -4,14 +4,20 @@ import { env } from '../src/config/env.js';
 import { appUpdateEnvSchema, publicAndroidUpdatePolicy } from '../src/config/app-update.js';
 
 describe('Politique de mise a jour Android', () => {
-  test('est desactivee par defaut et ne publie aucun secret', () => {
+  test('exige Android 1.2.3 (build 20) par défaut et ne publie aucun secret', () => {
     const config = appUpdateEnvSchema.parse({});
     const policy = publicAndroidUpdatePolicy({ ...config, JWT_ACCESS_SECRET: 'secret' });
-    expect(policy.enabled).toBe(false);
+    expect(policy).toMatchObject({
+      enabled: true, latestVersion: '1.2.3', latestVersionCode: 20, minVersionCode: 20
+    });
     expect(Object.keys(policy).sort()).toEqual([
       'enabled', 'latestVersion', 'latestVersionCode', 'minVersionCode',
       'releaseNotes', 'remindAfterHours', 'updateUrl'
     ]);
+  });
+
+  test('permet de désactiver la mise à jour pendant un déploiement progressif', () => {
+    expect(appUpdateEnvSchema.parse({ MOBILE_ANDROID_UPDATE_ENABLED: 'false' }).MOBILE_ANDROID_UPDATE_ENABLED).toBe(false);
   });
 
   test.each([
