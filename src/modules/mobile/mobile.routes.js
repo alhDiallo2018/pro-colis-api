@@ -37,6 +37,9 @@ const lookupLimit = rateLimit({ windowMs: 60000, limit: 12, keyGenerator: req =>
 const confirmLimit = rateLimit({ windowMs: 600000, limit: 6, skipSuccessfulRequests: true,
   keyGenerator: req => req.user.id, message: { success: false, message: 'Trop d’essais. Réessayez dans dix minutes.' } });
 mobileRouter.post('/driver/handovers/lookup', ...driver, lookupLimit, transfer.lookup);
+// Une requête par pause de frappe : la limite suit une saisie normale.
+mobileRouter.post('/driver/handovers/search', ...driver,
+  rateLimit({ windowMs: 60000, limit: 60, keyGenerator: req => req.user.id }), transfer.search);
 mobileRouter.get('/driver/handovers/incoming', ...driver, transfer.incoming);
 
 // ============================================================

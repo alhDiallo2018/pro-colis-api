@@ -114,6 +114,37 @@ describe('SCP-010 — correspondances inter-véhicules (ParcelHandover)', () => 
     expect(refreshed.assignedDriverId).toBe(driverB.id);
   });
 
+  test('recherche pendant la saisie : nom, début du numéro, favoris, sans numéro complet', async () => {
+    const parcel = await createHandoverableParcel();
+    const find = (body, account = driverA) => request(app).post('/api/v1/driver/handovers/search')
+      .set(authHeader(account.token)).send({ parcelId: parcel.id, ...body });
+    const local = '76' + String(Date.now()).slice(-7);
+    const fullName = `Zeynab Relais ${suffix}`;
+    await prisma.user.update({ where: { id: driverC.id }, data: { phone: '+221' + local, fullName, driverStatus: 'busy',
+      profilePhoto: 'https://exemple.test/z.jpg',
+      vehicles: { create: { plateNumber: `R${suffix}`, model: 'Partner', type: 'van' } } } });
+
+    const expected = { id: driverC.id, fullName, profilePhoto: 'https://exemple.test/z.jpg', driverStatus: 'busy',
+      isVerified: true, vehicleType: 'van', phoneEnd: local.slice(-2) };
+    for (const q of [`relais ${suffix}`, local.slice(0, 8), '+221 ' + local.slice(0, 8), '00221' + local]) {
+      const res = await find({ q });
+      expect(res.status).toBe(200);
+      expect(res.body.drivers).toEqual([expected]);
+      expect(JSON.stringify(res.body)).not.toContain(local);
+    }
+    expect((await find({ ids: [driverC.id, driverA.id, sender.id] })).body.drivers).toEqual([expected]);
+    // Soi-même, une saisie trop courte et les jokers SQL ne renvoient personne.
+    expect((await find({ q: `Ho 95` })).body.drivers.map(d => d.id)).not.toContain(driverA.id);
+    for (const q of ['', 'z', '%%', '__']) expect((await find({ q })).body.drivers).toEqual([]);
+    // Un compte suspendu disparaît ; sans mission en cours, pas d'annuaire.
+    await prisma.user.update({ where: { id: driverC.id }, data: { status: 'suspended' } });
+    expect((await find({ q: `relais ${suffix}` })).body.drivers).toEqual([]);
+    await prisma.user.update({ where: { id: driverC.id }, data: { status: 'active' } });
+    expect((await find({ q: 'relais' }, driverB)).status).toBe(409);
+    expect((await find({ q: 'relais' }, sender)).status).toBe(403);
+    await prisma.vehicle.deleteMany({ where: { driverId: driverC.id } });
+  });
+
   test('un second handover actif est refusé (unique partiel)', async () => {
     const parcel = await createHandoverableParcel();
     const first = await request(app)
