@@ -240,13 +240,21 @@ def deploy(backup):
             raise RuntimeError('Projet Compose actif inattendu.')
         docker('tag', row['Image'], 'procolis-rollback-' + row['Name'].lstrip('/') + ':' + backup.name)
     api_bind = {'source': str(API / 'data'), 'target': '/app/data'}
+    caddy_bind = {'source': str(WEB / 'Caddyfile'), 'target': '/etc/caddy/Caddyfile'}
     for row in current:
         for mount in row.get('Mounts', []):
-            if (row.get('Name', '').lstrip('/') == 'sendprocolis-api'
+            cname = row.get('Name', '').lstrip('/')
+            if (cname == 'sendprocolis-api'
                     and mount.get('Type') == 'bind'
                     and mount.get('Destination') == api_bind['target']):
                 if mount.get('Source') != api_bind['source']:
                     raise RuntimeError('Source bind active inattendue pour ' + api_bind['target'])
+                continue
+            if (cname == 'sendprocolis-caddy'
+                    and mount.get('Type') == 'bind'
+                    and mount.get('Destination') == caddy_bind['target']):
+                if mount.get('Source') != caddy_bind['source']:
+                    raise RuntimeError('Source bind active inattendue pour ' + caddy_bind['target'])
                 continue
             if mount.get('Type') != 'volume':
                 raise RuntimeError('Montage actif inattendu.')

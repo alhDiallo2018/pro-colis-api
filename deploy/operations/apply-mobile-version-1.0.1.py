@@ -15,7 +15,7 @@ import time
 import urllib.request
 
 HELPER = Path('/usr/local/sbin/procolis-deploy')
-HELPER_SHA256 = 'd4a2dd8b7318b106e6d7575fc6dee68b416bcab37d20b33b86560b86cf8e943d'
+HELPER_SHA256 = '911d8b8f516a2954485b0b6e03cb282b0b23bcd1f6e99e0053a9ecbd62e15199'
 VALUES = {
     'MOBILE_ANDROID_LATEST_VERSION': '1.0.1',
     'MOBILE_ANDROID_LATEST_VERSION_CODE': '7',

@@ -28,7 +28,7 @@ path = Path('/usr/local/sbin/procolis-deploy')
 st = path.lstat()
 if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
     raise SystemExit('Fichier privilegie non protege : ' + str(path))
-if hashlib.sha256(path.read_bytes()).hexdigest() != '89750b3c261ceaeb644746f14bab951feab07ac86f42e2f71960c762b2c9212c':
+if hashlib.sha256(path.read_bytes()).hexdigest() != 'd4a2dd8b7318b106e6d7575fc6dee68b416bcab37d20b33b86560b86cf8e943d':
     raise SystemExit('Version installee inattendue : ' + str(path))
 path = Path('/usr/local/sbin/procolis-deploy-report')
 st = path.lstat()
@@ -302,13 +302,21 @@ def deploy(backup):
             raise RuntimeError('Projet Compose actif inattendu.')
         docker('tag', row['Image'], 'procolis-rollback-' + row['Name'].lstrip('/') + ':' + backup.name)
     api_bind = {'source': str(API / 'data'), 'target': '/app/data'}
+    caddy_bind = {'source': str(WEB / 'Caddyfile'), 'target': '/etc/caddy/Caddyfile'}
     for row in current:
         for mount in row.get('Mounts', []):
-            if (row.get('Name', '').lstrip('/') == 'sendprocolis-api'
+            cname = row.get('Name', '').lstrip('/')
+            if (cname == 'sendprocolis-api'
                     and mount.get('Type') == 'bind'
                     and mount.get('Destination') == api_bind['target']):
                 if mount.get('Source') != api_bind['source']:
                     raise RuntimeError('Source bind active inattendue pour ' + api_bind['target'])
+                continue
+            if (cname == 'sendprocolis-caddy'
+                    and mount.get('Type') == 'bind'
+                    and mount.get('Destination') == caddy_bind['target']):
+                if mount.get('Source') != caddy_bind['source']:
+                    raise RuntimeError('Source bind active inattendue pour ' + caddy_bind['target'])
                 continue
             if mount.get('Type') != 'volume':
                 raise RuntimeError('Montage actif inattendu.')

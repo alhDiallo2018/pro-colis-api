@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 from uuid import UUID, uuid4
 
 HELPER = Path('/usr/local/sbin/procolis-deploy')
-HELPER_SHA256 = 'd4a2dd8b7318b106e6d7575fc6dee68b416bcab37d20b33b86560b86cf8e943d'
+HELPER_SHA256 = '911d8b8f516a2954485b0b6e03cb282b0b23bcd1f6e99e0053a9ecbd62e15199'
 LEGACY = Path('/home/debian/procolis/SendProColis-Api/uploads')
 VOLUME = 'sendprocolis-web_api-uploads'
 ACTIVE = Path('/var/lib/docker/volumes') / VOLUME / '_data'
