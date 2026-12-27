@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 
 HELPER = Path('/usr/local/sbin/procolis-deploy')
-HELPER_SHA256 = '8178a618fe9dea7b8f9d12913f45550e3ea93f8f71c16c31a04a29a8f71c2aec'
+HELPER_SHA256 = 'd4a2dd8b7318b106e6d7575fc6dee68b416bcab37d20b33b86560b86cf8e943d'
 API_REVISION = '4fe4b36ba235365f3c153a83066ce375bbcf26b8'
 WEB_REVISION = 'c350eb7fc17b5c71edb7697129f80ac2ba827870'
 GOOGLE_CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'

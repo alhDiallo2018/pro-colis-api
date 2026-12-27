@@ -38,4 +38,4 @@ class DeploymentReportTests(unittest.TestCase):
                 self.assertIn((base / source).read_text(), content)
             self.assertIn('flock -n 9', content)
             self.assertIn('/usr/sbin/visudo -c', content)
-        self.assertIn('5299980c4c84a821a508c9be8810442c1d9395e107c98e287d8eb973e1fbb105', (base / 'update-procolis-deploy.sh').read_text())
+        self.assertIn('bbf25402a591efd949c55c09582f1493c8b7459b4394ccd619515218f47faab8', (base / 'update-procolis-deploy.sh').read_text())

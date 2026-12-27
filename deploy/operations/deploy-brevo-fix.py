@@ -10,7 +10,7 @@ import stat
 import sys
 
 HELPER = Path('/usr/local/sbin/procolis-deploy')
-HELPER_SHA256 = '8178a618fe9dea7b8f9d12913f45550e3ea93f8f71c16c31a04a29a8f71c2aec'
+HELPER_SHA256 = 'd4a2dd8b7318b106e6d7575fc6dee68b416bcab37d20b33b86560b86cf8e943d'
 API_REVISION = '9ac4ff32d6bcd96eca4d5acae49fe80f15860404'
 WEB_REVISION = 'bf9cc01594c74e3a480f6fc1b51cfdfee95b7f76'
 GOOGLE_CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'

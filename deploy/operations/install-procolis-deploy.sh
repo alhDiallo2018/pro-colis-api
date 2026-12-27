@@ -66,8 +66,8 @@ import urllib.request
 BASE = Path('/home/debian/procolis')
 API = BASE / 'SendProColis-Api'
 WEB = BASE / 'SendProColis-Web'
-REVISIONS = {API: 'a8ec02de94bae174f34f703a90f31e77ef1a5b08',
-             WEB: '7361674196f78212cd3949d72a7a4ddddc26c278'}
+REVISIONS = {API: '8c27162d246d9acc2412d831f29a1f45fe8ae145',
+             WEB: '3cf10ab279f0022bf32b86d8f22d7d5855af8ed5'}
 CLIENT = '856894814285-blm20bnfamss8spptpjvp2c5984rgsni.apps.googleusercontent.com'
 ANDROID_CLIENT = '856894814285-liup8k5nqvth5f10h2bcnd82obc4v5vi.apps.googleusercontent.com'
 STATE = Path('/var/lib/procolis-deploy')
@@ -442,8 +442,8 @@ import sys
 
 STATE = Path('/var/lib/procolis-deploy')
 BASE = Path('/home/debian/procolis')
-REVISIONS = {'SendProColis-Api': 'a8ec02de94bae174f34f703a90f31e77ef1a5b08',
-             'SendProColis-Web': '7361674196f78212cd3949d72a7a4ddddc26c278'}
+REVISIONS = {'SendProColis-Api': '8c27162d246d9acc2412d831f29a1f45fe8ae145',
+             'SendProColis-Web': '3cf10ab279f0022bf32b86d8f22d7d5855af8ed5'}
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'}
 
 
