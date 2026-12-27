@@ -30,7 +30,7 @@ const DEFAULTS = Object.freeze({
   pointsMultiDevices: 10,
   pointsRecentCancellations: 10,
   // Seuils d'étiquette.
-  flagThresholds: { low: 20, medium: 50, high: 75 }
+  flagThresholds: { low: 20, medium: 35, high: 75 }
 });
 
 function isFiniteNumber(v) {

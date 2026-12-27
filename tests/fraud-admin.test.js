@@ -108,6 +108,10 @@ describe('FRA-1 — fraude super-admin', () => {
     await backdateUserCreatedAt(highUser.id, 3);
     const p3 = await createParcelsForSender(highUser.id, { total: 10, cancelled: 6, recentCancelled: 5 });
     parcelIds.push(...p3);
+    // Dette d'annulation impayée → +20.
+    await prisma.clientPenaltyDebt.create({
+      data: { userId: highUser.id, parcelId: p3[0], amount: 500, remaining: 500, reference: `FR-${suffix}` },
+    });
     // OTP failures > 5 sur 24h → +20.
     for (let i = 0; i < 6; i++) {
       await prisma.otpCode.create({
@@ -125,6 +129,7 @@ describe('FRA-1 — fraude super-admin', () => {
 
   afterAll(async () => {
     await prisma.fraudAlert.deleteMany({ where: { userId: { in: userIds } } });
+    await prisma.clientPenaltyDebt.deleteMany({ where: { userId: { in: userIds } } });
     await prisma.otpCode.deleteMany({ where: { userId: { in: userIds } } });
     if (parcelIds.length) {
       await prisma.parcelEvent.deleteMany({ where: { parcelId: { in: parcelIds } } });
