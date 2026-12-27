@@ -306,6 +306,7 @@ model User {
   ratingsReceived           Rating[]                  @relation("RatingDriver")
   handoversAsFromDriver     ParcelHandover[]          @relation("ParcelHandoverFromDriver")
   handoversAsToDriver       ParcelHandover[]          @relation("ParcelHandoverToDriver")
+  dispatchOffers            ParcelDispatchOffer[]
   shuttleStopConfirmations  ShuttleStopConfirmation[] @relation("ShuttleStopConfirmationDriver")
   shipmentBatches           ShipmentBatch[]
   customsDeclarationsSigned ParcelCustoms[]           @relation("ParcelCustomsSignedBy")
@@ -485,6 +486,7 @@ model Parcel {
   driverLocations         DriverLocation[]
   ratings                 Rating[]
   handovers               ParcelHandover[]
+  dispatch                ParcelDispatch?
   messages                Message[]
   negotiationMessages     NegotiationMessage[]
   clientPenaltyDebts      ClientPenaltyDebt[]
@@ -2172,4 +2174,45 @@ model BusinessProfile {
 
   @@index([status, submittedAt])
   @@map("business_profiles")
+}
+
+// Colis proposé à plusieurs chauffeurs proches ; le premier qui accepte l'obtient.
+model ParcelDispatch {
+  id          String                @id @default(uuid()) @db.Uuid
+  parcelId    String                @unique @map("parcel_id") @db.Uuid
+  // searching | accepted | expired | cancelled (CHECK en base).
+  status      String                @default("searching")
+  round       Int                   @default(0)
+  latitude    Decimal               @db.Decimal(10, 7)
+  longitude   Decimal               @db.Decimal(10, 7)
+  vehicleType String?               @map("vehicle_type")
+  expiresAt   DateTime?             @map("expires_at") @db.Timestamptz
+  createdAt   DateTime              @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+  parcel      Parcel                @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+  offers      ParcelDispatchOffer[]
+
+  @@index([status, expiresAt])
+  @@map("parcel_dispatches")
+}
+
+model ParcelDispatchOffer {
+  id           String         @id @default(uuid()) @db.Uuid
+  dispatchId   String         @map("dispatch_id") @db.Uuid
+  driverId     String         @map("driver_id") @db.Uuid
+  round        Int
+  // pending | countered | declined | accepted | expired | closed (CHECK en base).
+  status       String         @default("pending")
+  distanceKm   Decimal        @map("distance_km") @db.Decimal(6, 1)
+  counterPrice Decimal?       @map("counter_price") @db.Decimal(12, 2)
+  expiresAt    DateTime       @map("expires_at") @db.Timestamptz
+  seenAt       DateTime?      @map("seen_at") @db.Timestamptz
+  respondedAt  DateTime?      @map("responded_at") @db.Timestamptz
+  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz
+  dispatch     ParcelDispatch @relation(fields: [dispatchId], references: [id], onDelete: Cascade)
+  driver       User           @relation(fields: [driverId], references: [id], onDelete: Cascade)
+
+  @@unique([dispatchId, driverId])
+  @@index([driverId, status, expiresAt])
+  @@map("parcel_dispatch_offers")
 }

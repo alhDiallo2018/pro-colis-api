@@ -3,6 +3,7 @@ import { env } from './config/env.js';
 import { logger } from './config/logger.js';
 import { disconnectPrisma } from './config/prisma.js';
 import { attachNotificationPushBridge } from './utils/push.js';
+import { startDispatchWorker } from './modules/dispatch/dispatch.service.js';
 import { startSupportReassignmentWorker } from './modules/support/chat.service.js';
 import { startWebhookWorker, stopWebhookWorker } from './utils/webhook-queue.js';
 
@@ -15,6 +16,8 @@ const stopSupportWorker = startSupportReassignmentWorker();
 // exponentiel. Activé seulement hors tests (les tests appellent
 // `tickWebhookWorker` à la main pour déterminisme).
 startWebhookWorker();
+// Élargit les recherches de chauffeur arrivées au bout de leur délai.
+const stopDispatchWorker = startDispatchWorker();
 
 const server = app.listen(env.PORT, () => {
   logger.info({ port: env.PORT }, 'PRO COLIS API started');
@@ -27,6 +30,7 @@ async function shutdown(signal, exitCode = 0) {
   shuttingDown = true;
   stopSupportWorker();
   stopWebhookWorker();
+  stopDispatchWorker();
 
   logger.info({ signal, exitCode }, 'Stopping PRO COLIS API');
 

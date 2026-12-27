@@ -24,6 +24,7 @@ import { shuttleRouter } from './modules/shuttle/shuttle.routes.js';
 import { integrationsRouter } from './modules/integrations/integrations.routes.js';
 import { observabilityRouter } from './modules/observability/observability.routes.js';
 import { consolidationRouter } from './modules/consolidation/consolidation.routes.js';
+import { dispatchRouter } from './modules/dispatch/dispatch.routes.js';
 import { fraudRouter } from './modules/fraud/fraud.routes.js';
 import {
   adminReferenceRouter,
@@ -104,6 +105,7 @@ apiV1.use('/reference', publicReferenceRouter);
 // (le fallback statique `public/manifest.webmanifest` reste en place si l'API
 // est injoignable — rollback instantané via la config DNS).
 apiV1.get('/manifest.webmanifest', getManifest);
+apiV1.use('/', dispatchRouter);
 apiV1.use('/', mobileRouter);
 
 app.use('/api/v1', apiV1);

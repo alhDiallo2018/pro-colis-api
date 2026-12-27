@@ -24,7 +24,8 @@ const DEFAULTS = Object.freeze({
 });
 
 // Mêmes statuts actifs que l'ETA (doublon volontaire : service pur).
-const ACTIVE_STATUSES = Object.freeze(['picked_up', 'in_transit', 'arrived', 'out_for_delivery']);
+// Un colis arrivé attend sa remise : l'absence de GPS n'y est plus une anomalie.
+const ACTIVE_STATUSES = Object.freeze(['picked_up', 'in_transit', 'out_for_delivery']);
 
 function toRad(deg) {
   return (deg * Math.PI) / 180;

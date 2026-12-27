@@ -43,6 +43,12 @@ export const LIMITS_DEFAULTS = Object.freeze({
   addressMaxChars: 500,
   phoneMaxChars: 30,
 
+  // Demande groupée : chauffeurs par vague, vagues, rayon de la première (km).
+  // Le rayon double à chaque vague.
+  dispatchBatchSize: 5,
+  dispatchMaxRounds: 3,
+  dispatchRadiusKm: 3,
+
   // Annonces / cash / messages courts
   annonceDescriptionMaxChars: 200,
   cashJustificationMaxChars: 200,

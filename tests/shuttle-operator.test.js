@@ -52,13 +52,13 @@ describe('shuttle-operator CRUD (RBAC + ownership)', () => {
       ],
     });
     expect(created.status).toBe(201);
-    const lineId = created.body.data.line.id;
-    expect(created.body.data.line.stops).toHaveLength(2);
+    const lineId = created.body.line.id;
+    expect(created.body.line.stops).toHaveLength(2);
 
     // Bob ne doit voir ni lister ni modifier la ligne d'Alice.
     const bobList = await request(app).get(`${base}/lines`).set(authHeader(bob.token));
     expect(bobList.status).toBe(200);
-    expect(bobList.body.data.lines).toHaveLength(0);
+    expect(bobList.body.lines).toHaveLength(0);
 
     const bobUpdate = await request(app).patch(`${base}/lines/${lineId}`).set(authHeader(bob.token)).send({ name: 'piraté' });
     expect(bobUpdate.status).toBe(404);
@@ -80,7 +80,7 @@ describe('shuttle-operator CRUD (RBAC + ownership)', () => {
       capacity: 20,
     });
     expect(created.status).toBe(201);
-    const vehicleId = created.body.data.vehicle.id;
+    const vehicleId = created.body.vehicle.id;
 
     // Alice ne peut pas dupliquer la plaque dans sa propre flotte.
     const dup = await request(app).post(`${base}/vehicles`).set(authHeader(alice.token)).send({
@@ -98,10 +98,10 @@ describe('shuttle-operator CRUD (RBAC + ownership)', () => {
     const del = await request(app).delete(`${base}/vehicles/${vehicleId}`).set(authHeader(alice.token));
     expect(del.status).toBe(200);
     const list = await request(app).get(`${base}/vehicles`).set(authHeader(alice.token));
-    expect(list.body.data.vehicles.find((v) => v.id === vehicleId)).toBeUndefined();
+    expect(list.body.vehicles.find((v) => v.id === vehicleId)).toBeUndefined();
 
     // Nettoyage côté Bob.
-    await request(app).delete(`${base}/vehicles/${bobSame.body.data.vehicle.id}`).set(authHeader(bob.token));
+    await request(app).delete(`${base}/vehicles/${bobSame.body.vehicle.id}`).set(authHeader(bob.token));
   });
 
   test('CRUD horaires : rattachement ligne obligatoire + validation HH:MM', async () => {
@@ -117,7 +117,7 @@ describe('shuttle-operator CRUD (RBAC + ownership)', () => {
         { order: 2, zoneId: zone2.id, label: 'Rufisque' },
       ],
     });
-    const lineId = line.body.data.line.id;
+    const lineId = line.body.line.id;
 
     // Alice crée un horaire valide.
     const ok = await request(app).post(`${base}/schedules`).set(authHeader(alice.token)).send({
@@ -152,7 +152,7 @@ describe('shuttle-operator CRUD (RBAC + ownership)', () => {
   test('Overview renvoie les compteurs de l’opérateur seul', async () => {
     const res = await request(app).get(`${base}/overview`).set(authHeader(alice.token));
     expect(res.status).toBe(200);
-    expect(res.body.data).toEqual(expect.objectContaining({
+    expect(res.body).toEqual(expect.objectContaining({
       lineCount: expect.any(Number),
       vehicleCount: expect.any(Number),
       availableVehicleCount: expect.any(Number),

@@ -48,6 +48,10 @@ export const TIMINGS_DEFAULTS = Object.freeze({
   // Discovery
   positionTtlMs: 600_000,
 
+  // Demande groupée : délai de réponse des chauffeurs, puis rythme des lectures
+  dispatchResponseSec: 45,
+  dispatchPollMs: 3_000,
+
   // Webhooks internes
   webhookRetryBackoffBaseMs: 30_000,
   webhookPollIntervalMs: 15_000,

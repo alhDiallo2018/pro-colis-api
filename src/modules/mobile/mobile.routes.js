@@ -57,7 +57,7 @@ mobileRouter.put('/users/profile-photo', authenticate, mobileController.updatePr
 
 mobileRouter.get('/client/debts', authenticate, requireRoles('client'), mobileController.clientDebts);
 mobileRouter.get('/client/wallet', authenticate, requireRoles('client'), mobileController.getClientWallet);
-mobileRouter.put('/client/profile', authenticate, requireRoles('client'), mobileController.updateProfile);
+mobileRouter.put('/client/profile', authenticate, requireRoles('client', 'shuttle_operator'), mobileController.updateProfile);
 mobileRouter.get('/client/parcels/my-parcels', authenticate, requireRoles('client'), mobileController.clientParcels);
 mobileRouter.post('/client/parcels/create', authenticate, requireRoles('client'), mobileController.createParcel);
 mobileRouter.post('/client/parcels/bulk-create', authenticate, requireRoles('client'), business.requireBusiness, mobileController.bulkCreateParcels);
@@ -210,7 +210,6 @@ mobileRouter.post('/driver/parcels/:parcelId/cancel', authenticate, requireRoles
 // ============================================================
 
 mobileRouter.post('/driver/parcels/:parcelId/declare-cash', authenticate, requireRoles('driver'), mobileController.declareCashCollection);
-mobileRouter.get('/driver/parcels/:parcelId/delivery-code', authenticate, requireRoles('driver'), mobileController.clientDeliveryCode);
 mobileRouter.get('/driver/cash-declarations', authenticate, requireRoles('driver'), mobileController.driverCashDeclarations);
 mobileRouter.post('/driver/bids', authenticate, requireRoles('driver'), mobileController.createBid);
 mobileRouter.get('/driver/bids/sent', authenticate, requireRoles('driver'), mobileController.driverBidsSent);
@@ -660,6 +659,7 @@ mobileRouter.post(
   mobileController.acceptAdvertisementOffer
 );
 mobileRouter.post('/advertisements/:advertisementId/offers/:offerId/reject', authenticate, mobileController.rejectAdvertisementOffer);
+mobileRouter.get('/advertisements/:advertisementId/offers/:offerId/negotiations', authenticate, mobileController.advertisementOfferNegotiations);
 mobileRouter.post('/advertisements/:advertisementId/offers/:offerId/negotiate', authenticate, mobileController.negotiateAdvertisementOffer);
 
 // Récupérer le colis depuis une annonce

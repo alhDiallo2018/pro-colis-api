@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { googleRouter } from './google.routes.js';
 import { authenticate } from '../../middlewares/auth.middleware.js';
 import { validate } from '../../middlewares/validate.middleware.js';
-import { authRateLimit } from '../../middlewares/rate-limit.middleware.js';
+import { authRateLimit, pinRateLimit } from '../../middlewares/rate-limit.middleware.js';
 import { loginWithPinSchema, logoutSchema, refreshSchema, registerSchema, sendOtpSchema, verifyOtpSchema, forgotPasswordSchema, resetPasswordSchema, changePasswordSchema, verifyEmailSchema, resendVerificationSchema } from './auth.validators.js';
 import * as authController from './auth.controller.js';
 
@@ -10,8 +10,8 @@ export const authRouter = Router();
 authRouter.use('/google', googleRouter);
 
 authRouter.post('/register', authRateLimit, validate(registerSchema), authController.register);
-authRouter.post('/login', authRateLimit, validate(loginWithPinSchema), authController.loginWithPin);
-authRouter.post('/login-with-pin', authRateLimit, validate(loginWithPinSchema), authController.loginWithPin);
+authRouter.post('/login', authRateLimit, validate(loginWithPinSchema), pinRateLimit, authController.loginWithPin);
+authRouter.post('/login-with-pin', authRateLimit, validate(loginWithPinSchema), pinRateLimit, authController.loginWithPin);
 authRouter.post('/refresh', authRateLimit, validate(refreshSchema), authController.refresh);
 // Detenir le refresh token suffit a fermer sa propre session : exiger en plus un
 // access token valide empecherait de se deconnecter apres son expiration.

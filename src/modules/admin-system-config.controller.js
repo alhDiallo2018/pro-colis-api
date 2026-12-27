@@ -27,7 +27,7 @@ import { invalidateByKey, invalidateByKeys, groupForKey } from '../utils/system-
  * les valeurs masquées) et `/admin/notifications/brevo-config`. Les secrets
  * en clair ne doivent JAMAIS passer par une mutation batch anodine.
  */
-const PROTECTED_WRITE_KEYS = Object.freeze(
+export const PROTECTED_WRITE_KEYS = Object.freeze(
   new Set([
     'paydunya.masterKey',
     'paydunya.privateKey',

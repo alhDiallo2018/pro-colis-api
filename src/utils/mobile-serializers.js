@@ -1,3 +1,4 @@
+import { transportWords } from './transport-search.js';
 import { meaningfulLocationLabel } from './location-label.js';
 import { snapshotToCancellation } from './cancellation.js';
 
@@ -88,6 +89,19 @@ export function serializeUser(user) {
 }
 
 /**
+ * Fiche d'une personne avec qui l'accord n'est pas conclu : aucun moyen de la
+ * joindre hors de la messagerie, sinon la course se conclut sans la plateforme.
+ */
+export function serializeUserWithoutContact(user) {
+  if (!user) return null;
+  const { phone, email, address, gender, lastLogin, lastActiveAt, vehiclePlate, ...visible } = serializeUser(user);
+  return visible;
+}
+
+const OUTSIDE_ROLES = ['client', 'driver', 'shuttle_operator'];
+export const isStaff = viewer => Boolean(viewer?.role) && !OUTSIDE_ROLES.includes(viewer.role);
+
+/**
  * DTO public d'un chauffeur (WHITELIST stricte).
  *
  * Concu pour les endpoints publics (`/public/drivers/*`). N'expose jamais les
@@ -131,7 +145,8 @@ export function serializePublicDriver(driver, { detailed = false } = {}) {
   };
 }
 
-export function serializeBid(bid) {
+/** Le numéro du chauffeur ne sort qu'avec l'offre acceptée (ou pour l'équipe). */
+export function serializeBid(bid, { viewer } = {}) {
   if (!bid) return null;
 
   // L'historique est optionnel car toutes les requetes Prisma ne chargent pas
@@ -165,7 +180,7 @@ export function serializeBid(bid) {
     parcelId: bid.parcelId,
     driverId: bid.driverId,
     driverName: bid.driver?.fullName,
-    driverPhone: bid.driver?.phone,
+    driverPhone: bid.status === 'accepted' || isStaff(viewer) ? bid.driver?.phone : undefined,
     driverRating: decimalToString(bid.driver?.rating ?? null),
     driverCity: bid.driver?.city ?? null,
     driverZoneName: bid.driver?.garage?.name ?? null,
@@ -261,6 +276,13 @@ export function serializeParcelEvent(event) {
     timestamp: dateToIso(event.createdAt),
     createdAt: dateToIso(event.createdAt)
   };
+}
+
+/** Suivi par numéro, sans connexion : ni notes internes, ni preuves, ni compte. */
+export function serializePublicParcelEvent(event) {
+  if (!event) return null;
+  const { userId, photoUrl, metadata, ...publicEvent } = serializeParcelEvent(event);
+  return publicEvent;
 }
 
 /**
@@ -381,8 +403,16 @@ export function serializeParcel(parcel, options = {}) {
   // la commission et le mode d'encaissement de la mission.
   const redactPayment = options.redactPayment === true;
 
+  // Un chauffeur qui consulte, négocie ou a perdu la course ne reçoit aucun
+  // contact : seul le chauffeur retenu (ou l'auteur du colis) les obtient.
+  const { viewer } = options;
+  const hideContacts = viewer?.role === 'driver' &&
+    parcel.assignedDriverId !== viewer.id && parcel.senderId !== viewer.id;
+  const contact = value => (hideContacts ? undefined : value);
+  const person = hideContacts ? serializeUserWithoutContact : serializeUser;
+
   const paymentStatus = redactPayment ? undefined : parcel.paymentStatus;
-  const paymentPhoneNumber = redactPayment ? undefined : parcel.paymentPhoneNumber;
+  const paymentPhoneNumber = redactPayment || hideContacts ? undefined : parcel.paymentPhoneNumber;
   const cashCollectedAmount = redactPayment ? undefined : decimalToString(parcel.cashCollectedAmount);
   const cashCollectedAt = redactPayment ? undefined : dateToIso(parcel.cashCollectedAt);
 
@@ -391,11 +421,11 @@ export function serializeParcel(parcel, options = {}) {
     trackingNumber: parcel.trackingNumber,
     senderId: parcel.senderId,
     senderName: parcel.senderName,
-    senderPhone: parcel.senderPhone,
-    senderEmail: parcel.senderEmail,
+    senderPhone: contact(parcel.senderPhone),
+    senderEmail: contact(parcel.senderEmail),
     receiverName: parcel.receiverName,
-    receiverPhone: parcel.receiverPhone,
-    receiverEmail: parcel.receiverEmail,
+    receiverPhone: contact(parcel.receiverPhone),
+    receiverEmail: contact(parcel.receiverEmail),
     receiverAddress: parcel.receiverAddress,
     description: parcel.description,
     weight: decimalToString(parcel.weight),
@@ -428,12 +458,13 @@ export function serializeParcel(parcel, options = {}) {
     // assigned_driver_id, mais les clients publies lisent encore `driverId`.
     driverId: parcel.assignedDriverId,
     driverName: parcel.assignedDriver?.fullName,
-    driverPhone: parcel.assignedDriver?.phone,
-    driver: serializeUser(parcel.assignedDriver),
+    driverPhone: contact(parcel.assignedDriver?.phone),
+    driver: person(parcel.assignedDriver),
     assignedDriverId: parcel.assignedDriverId,
-    assignedDriver: serializeUser(parcel.assignedDriver),
+    assignedDriver: person(parcel.assignedDriver),
     proposedDriverId: parcel.proposedDriverId,
-    proposedDriver: serializeUser(parcel.proposedDriver),
+    // Après l'accord, ses coordonnées sont dans `assignedDriver`.
+    proposedDriver: isStaff(viewer) ? serializeUser(parcel.proposedDriver) : serializeUserWithoutContact(parcel.proposedDriver),
     proposedDriverName: parcel.proposedDriver?.fullName,
     price: decimalToString(parcel.price),
     proposedPrice: decimalToString(parcel.proposedPrice),
@@ -472,7 +503,7 @@ export function serializeParcel(parcel, options = {}) {
     createdAt: dateToIso(parcel.createdAt),
     updatedAt: dateToIso(parcel.updatedAt),
     ...serializeParcelProposal(parcel),
-    bids: parcel.bids?.map(serializeBid) || [],
+    bids: parcel.bids?.map(bid => serializeBid(hideContacts ? { ...bid, driver: { ...bid.driver, phone: undefined } } : bid, { viewer })) || [],
     events: parcel.events?.map(serializeParcelEvent) || [],
     media: parcel.media?.map(serializeMedia) || [],
     photoUrls: parcel.media?.filter((item) => item.mediaType === 'photo').map((item) => item.url) || [],
@@ -664,7 +695,12 @@ export function serializeScoreTransaction(transaction) {
   };
 }
 
-export function serializeAdvertisement(advertisement) {
+/**
+ * Une annonce se consulte sans compte : par défaut, ni contact du chauffeur ni
+ * détail des offres. `viewer` ouvre le détail au chauffeur de l'annonce, à
+ * l'équipe, et à chaque client pour sa propre offre.
+ */
+export function serializeAdvertisement(advertisement, { viewer } = {}) {
   if (!advertisement) return null;
   // Un libellé vide en base ne doit pas masquer la zone chargée ; les anciennes
   // annonces utilisent les garages, les annonces libres seulement la ville.
@@ -682,7 +718,7 @@ export function serializeAdvertisement(advertisement) {
   return {
     id: advertisement.id,
     driverId: advertisement.driverId,
-    driver: serializeUser(advertisement.driver),
+    driver: isStaff(viewer) ? serializeUser(advertisement.driver) : serializeUserWithoutContact(advertisement.driver),
     departureGarageId: advertisement.departureGarageId,
     arrivalGarageId: advertisement.arrivalGarageId,
     departureZoneId: advertisement.departureZoneId,
@@ -703,15 +739,22 @@ export function serializeAdvertisement(advertisement) {
     status: advertisement.status,
     metadata: advertisement.metadata,
     itinerary: advertisement.metadata?.itinerary ?? null,
+    transitLineId: advertisement.transitLineId ?? null,
+    searchText: transportWords(advertisement).join(' '),
     transport: advertisement.metadata?.transport ?? null,
-    offers: advertisement.offers?.map(offer => serializeAdvertisementOffer({ ...offer, advertisement })) || [],
+    offers: advertisement.offers?.map(offer => serializeAdvertisementOffer({ ...offer, advertisement }, { viewer })) || [],
     createdAt: dateToIso(advertisement.createdAt),
     updatedAt: dateToIso(advertisement.updatedAt)
   };
 }
 
-export function serializeAdvertisementOffer(offer) {
+/** Contacts seulement pour une offre acceptée ; rien du colis d'un autre client. */
+export function serializeAdvertisementOffer(offer, { viewer } = {}) {
   if (!offer) return null;
+  const staff = isStaff(viewer);
+  const driverId = offer.advertisement?.driverId ?? null;
+  const party = staff || (viewer && [driverId, offer.clientId].includes(viewer.id));
+  const agreed = staff || (party && (offer.status === 'accepted' || offer.clientId === viewer.id));
   return {
     id: offer.id,
     advertisementId: offer.advertisementId,
@@ -723,16 +766,16 @@ export function serializeAdvertisementOffer(offer) {
     } : null,
     boardingStop: resolveStopInfo(offer, offer.boardingStopOrder),
     dropOffStop: resolveStopInfo(offer, offer.dropOffStopOrder),
-    clientId: offer.clientId,
-    client: serializeUser(offer.client),
-    parcelId: offer.parcelId,
-    parcel: offer.parcel ? {
+    clientId: party ? offer.clientId : null,
+    client: !party ? null : agreed ? serializeUser(offer.client) : serializeUserWithoutContact(offer.client),
+    parcelId: party ? offer.parcelId : null,
+    parcel: party && offer.parcel ? {
       id: offer.parcel.id,
       trackingNumber: offer.parcel.trackingNumber,
       description: offer.parcel.description,
       weight: offer.parcel.weight,
       receiverName: offer.parcel.receiverName,
-      receiverPhone: offer.parcel.receiverPhone,
+      receiverPhone: agreed ? offer.parcel.receiverPhone : undefined,
       receiverAddress: offer.parcel.receiverAddress,
       status: offer.parcel.status,
       type: offer.parcel.type,
@@ -741,9 +784,9 @@ export function serializeAdvertisementOffer(offer) {
       audioUrls: offer.parcel.media?.filter((item) => item.mediaType === 'audio').map((item) => item.url) || [],
     } : null,
     price: decimalToString(offer.price),
-    message: offer.message,
+    message: party ? offer.message : null,
     status: offer.status,
-    responseMessage: offer.responseMessage,
+    responseMessage: party ? offer.responseMessage : null,
     // Anti self-validation : le mobile masque les boutons côté camp qui a
     // posé la dernière offre. Fallback 'client' pour les offres historiques
     // dont la colonne n'a pas pu être rétro-populée.

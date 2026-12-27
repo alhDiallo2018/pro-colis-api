@@ -1,3 +1,4 @@
+import { randomInt } from 'node:crypto';
 import { normalizeVehicleType } from '../../utils/vehicle-types.js';
 import bcrypt from 'bcryptjs';
 import { releaseSupportSession } from '../support/chat.service.js';
@@ -308,7 +309,7 @@ export async function logoutAllSessions(userId) {
 }
 
 function generateOtpCode() {
-  return String(Math.floor(100000 + Math.random() * 900000));
+  return String(randomInt(100000, 1000000));
 }
 
 export async function sendOtp({ phone, email, purpose }) {

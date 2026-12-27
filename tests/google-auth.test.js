@@ -76,7 +76,7 @@ test('rejette les jetons invalides/expirés et les emails non vérifiés', async
   const response = await request(app).post('/api/v1/auth/google').send({ idToken: 'invalid-token-long-enough' });
   expect(response.status).toBe(401);
   expect(response.body.error.code).toBe('GOOGLE_TOKEN_INVALID');
-  expect(verify).toHaveBeenCalledWith({ idToken: 'invalid-token-long-enough', audience: clientId });
+  expect(verify).toHaveBeenCalledWith({ idToken: 'invalid-token-long-enough', audience: expect.arrayContaining([clientId]) });
   await expect(start(undefined, { email_verified: false })).rejects.toMatchObject({ code: 'GOOGLE_EMAIL_UNVERIFIED' });
 });
 

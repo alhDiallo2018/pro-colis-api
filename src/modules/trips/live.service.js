@@ -1,5 +1,6 @@
 import { prisma } from '../../config/prisma.js';
 import { ValidationError, ConflictError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
+import { matchesTransport } from '../../utils/transport-search.js';
 import { normalizeVehicleType } from '../../utils/vehicle-types.js';
 import { coordinate } from '../drivers/discovery.service.js';
 import { appendPosition, evaluateStopArrival } from './stop-arrival.service.js';
@@ -119,12 +120,12 @@ export async function liveJourneys(query, actor) {
     capturedAt: { gte: new Date(Date.now() - LIVE_TTL_MS) },
     advertisement: { status: 'open', ...(query.advertisementId ? { id: query.advertisementId } : {}) },
     driver: { status: 'active' }, vehicle: { deletedAt: null, isAvailable: true }
-  }, include: { advertisement: true, vehicle: true, driver: { select: { fullName: true } } }, orderBy: { capturedAt: 'desc' } });
+  }, include: { advertisement: { include: { transitLine: true } }, vehicle: true, driver: { select: { fullName: true } } }, orderBy: { capturedAt: 'desc' } });
   return rows.flatMap(row => {
     const ad = row.advertisement, itinerary = ad.metadata?.itinerary;
     if (row.vehicle.driverId !== row.driverId || row.vehicleId !== ad.metadata?.transport?.vehicleId || !itinerary) return [];
     if (actor.role !== 'client' && actor.id !== row.driverId) return [];
-    if (query.lineNumber && itinerary.lineNumber !== String(query.lineNumber).trim()) return [];
+    if (query.lineNumber && !matchesTransport(ad, query.lineNumber)) return [];
     if (query.pickupZoneId || query.dropoffZoneId) {
       const from = itinerary.stops.findIndex(s => s.zoneId === query.pickupZoneId);
       const to = itinerary.stops.findIndex(s => s.zoneId === query.dropoffZoneId);

@@ -1,3 +1,5 @@
+import { randomInt } from 'node:crypto';
+import { PROTECTED_WRITE_KEYS } from '../admin-system-config.controller.js';
 import { checkedUrl } from '../../utils/business-webhooks.js';
 import { once, validateRequestId } from '../reliability/idempotency.js';
 import { saveMedia } from '../reliability/media.js';
@@ -53,6 +55,7 @@ import { sendParcelStatusWhatsApp } from '../../utils/whatsapp.js';
 import { dispatchShipmentEvent } from '../../utils/shipment-webhook-service.js';
 import { aggregateShipperStats } from '../../utils/business-shipper-stats.js';
 import { validateOfferStops } from '../../utils/transit-offer-stops.js';
+import { matchesTransport } from '../../utils/transport-search.js';
 import { optimizeTour } from '../../utils/tour-optimizer.js';
 import { estimateShipping as estimateInternationalShipping } from '../../utils/international-carriers.js';
 import { buildTextPdf, suggestTruncate } from '../../utils/invoice-pdf.js';
@@ -109,6 +112,8 @@ import {
   serializeParcelEvent,
   serializePayment,
   serializePublicBid,
+  serializePublicParcelEvent,
+  isStaff,
   serializePublicDriver,
   serializePublicFreeParcel,
   serializePublicTrackingParcel,
@@ -220,6 +225,25 @@ function lastOfferSide(bid) {
   return last?.fromUserRole === 'client' ? 'client' : 'driver';
 }
 
+// Une offre n'engage que si le colis attend encore un chauffeur. Le verrou
+// empêche deux acceptations simultanées ; une offre ancienne ne peut pas
+// ranimer un colis annulé, en route ou déjà livré.
+async function lockOpenBid(tx, parcelId, bidId) {
+  await tx.$queryRaw`SELECT id FROM parcels WHERE id = ${parcelId}::uuid FOR UPDATE`;
+  const parcel = await tx.parcel.findFirst({ where: { id: parcelId, deletedAt: null } });
+  if (!parcel) throw new NotFoundError('Colis introuvable');
+  if (parcel.assignedDriverId || !['pending', 'free', 'negotiating'].includes(parcel.status)) {
+    throw new ConflictError('Ce colis n’est plus disponible.');
+  }
+  const bid = await tx.bid.findFirst({
+    where: { id: bidId, parcelId },
+    include: { parcel: true, driver: true, negotiationMessages: { orderBy: { createdAt: 'asc' } } }
+  });
+  if (!bid) throw new NotFoundError('Offre introuvable');
+  if (!['pending', 'countered'].includes(bid.status)) throw new ConflictError('Cette offre n’est plus en cours.');
+  return bid;
+}
+
 const parcelInclude = {
   departureGarage: true,
   arrivalGarage: true,
@@ -243,7 +267,7 @@ const parcelInclude = {
       negotiationMessages: {
         orderBy: { createdAt: 'asc' }
       }
-    }, 
+    },
     orderBy: { createdAt: 'desc' } 
   },
   events: { orderBy: { createdAt: 'asc' } },
@@ -806,6 +830,12 @@ async function scoreSnapshot(userId) {
 export const updateProfile = handle('profile.update', async (req, res) => {
   const allowed = ['fullName', 'email', 'phone', 'address', 'city', 'region', 'gender', 'driverStatus', 'garageId', 'profilePhoto'];
   const data = cleanUndefined(Object.fromEntries(allowed.map((key) => [key, req.body[key]])));
+
+  // La zone fixe le périmètre de consultation des justificatifs et des colis :
+  // personne ne modifie sa propre affectation depuis son profil.
+  if (req.user.role !== 'super_admin' && data.garageId !== undefined && data.garageId !== req.user.garageId) {
+    throw new ForbiddenError('Seul un gestionnaire autorisé peut modifier votre affectation.');
+  }
 
   const user = await prisma.user.update({
     where: { id: req.user.id },
@@ -1529,7 +1559,7 @@ export const clientParcels = handle('client.parcels', async (req, res) => {
     prisma.parcel.findMany({ 
       where, 
       include: parcelInclude, 
-      orderBy: { createdAt: 'desc' }, 
+      orderBy: { createdAt: 'desc' },
       skip, 
       take: limit 
     })
@@ -1537,7 +1567,7 @@ export const clientParcels = handle('client.parcels', async (req, res) => {
 
   return ok(res, { 
     message: 'Colis client', 
-    data: { parcels: parcels.map(serializeParcel) }, 
+    data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })) },
     meta: paginationMeta({ page, limit, total }) 
   });
 });
@@ -1556,7 +1586,7 @@ export const driverParcels = handle('driver.parcels', async (req, res) => {
     prisma.parcel.findMany({ 
       where, 
       include: parcelInclude, 
-      orderBy: { createdAt: 'desc' }, 
+      orderBy: { createdAt: 'desc' },
       skip, 
       take: limit 
     })
@@ -1564,7 +1594,7 @@ export const driverParcels = handle('driver.parcels', async (req, res) => {
   
   return ok(res, { 
     message: 'Colis chauffeur', 
-    data: { parcels: parcels.map((p) => serializeParcel(p, { redactPayment: true })) }, 
+    data: { parcels: parcels.map((p) => serializeParcel(p, { redactPayment: true, viewer: req.user })) },
     meta: paginationMeta({ page, limit, total }) 
   });
 });
@@ -1580,7 +1610,7 @@ export const garageParcels = handle('garage.parcels', async (req, res) => {
     prisma.parcel.count({ where }),
     prisma.parcel.findMany({ where, include: parcelInclude, orderBy: { createdAt: 'desc' }, skip, take: limit })
   ]);
-  return ok(res, { message: 'Colis zone', data: { parcels: parcels.map(serializeParcel) }, meta: paginationMeta({ page, limit, total }) });
+  return ok(res, { message: 'Colis zone', data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })) }, meta: paginationMeta({ page, limit, total }) });
 });
 
 export const superAdminParcels = handle('super.parcels', async (req, res) => {
@@ -1590,7 +1620,7 @@ export const superAdminParcels = handle('super.parcels', async (req, res) => {
     prisma.parcel.count({ where }),
     prisma.parcel.findMany({ where, include: parcelInclude, orderBy: { createdAt: 'desc' }, skip, take: limit })
   ]);
-  return ok(res, { message: 'Colis', data: { parcels: parcels.map(serializeParcel) }, meta: paginationMeta({ page, limit, total }) });
+  return ok(res, { message: 'Colis', data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })) }, meta: paginationMeta({ page, limit, total }) });
 });
 
 export const getParcelDetail = handle('parcel.detail', async (req, res) => {
@@ -1599,7 +1629,7 @@ export const getParcelDetail = handle('parcel.detail', async (req, res) => {
     buildPublicEta(parcel),
     buildPublicAnomalies(parcel)
   ]);
-  return ok(res, { message: 'Detail colis', data: { parcel: serializeParcel(parcel, { eta, anomalies }) } });
+  return ok(res, { message: 'Detail colis', data: { parcel: serializeParcel(parcel, { viewer: req.user, eta, anomalies }) } });
 });
 
 export const getDriverParcelDetail = handle('driver.parcel.detail', async (req, res) => {
@@ -1608,7 +1638,7 @@ export const getDriverParcelDetail = handle('driver.parcel.detail', async (req, 
     buildPublicEta(parcel),
     buildPublicAnomalies(parcel)
   ]);
-  return ok(res, { message: 'Detail colis', data: { parcel: serializeParcel(parcel, { redactPayment: true, eta, anomalies }) } });
+  return ok(res, { message: 'Detail colis', data: { parcel: serializeParcel(parcel, { viewer: req.user, redactPayment: true, eta, anomalies }) } });
 });
 
 // Redaction selon le rôle : un client ne voit pas les soldes privés du
@@ -1800,7 +1830,7 @@ async function runParcelCancellation(req, res, parcel, reason) {
   return ok(res, {
     message: cancellationMessage(outcome),
     data: {
-      parcel: serializeParcel(applied.parcel, redaction),
+      parcel: serializeParcel(applied.parcel, { ...redaction, viewer: req.user }),
       event: serializeParcelEvent(applied.event),
       cancellation: serializeCancellationMobile(outcome, redaction),
       reasons: selectableCancellationReasons(outcome.config, req.user.role),
@@ -2029,7 +2059,7 @@ export const respondToProposal = handle('proposal.respond', async (req, res) => 
   await notifyBusinessStatus(result);
   return ok(res, {
     message: statusMap[action],
-    data: { parcel: serializeParcel(result) }
+    data: { parcel: serializeParcel(result, { viewer: req.user }) }
   });
 });
 
@@ -2143,7 +2173,7 @@ export const respondToCounterProposal = handle('proposal.respondCounter', async 
   await notifyBusinessStatus(result);
   return ok(res, {
     message: action === 'accept' ? 'Contre-offre acceptée' : 'Contre-offre envoyée',
-    data: { parcel: serializeParcel(result) }
+    data: { parcel: serializeParcel(result, { viewer: req.user }) }
   });
 });
 
@@ -2173,7 +2203,7 @@ export const getDriverProposals = handle('proposal.list', async (req, res) => {
 
   return ok(res, {
     message: 'Propositions reçues',
-    data: { parcels: parcels.map(serializeParcel) },
+    data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })) },
     meta: paginationMeta({ page, limit, total })
   });
 });
@@ -2188,13 +2218,21 @@ function generateDeliveryCode() {
 
 async function getOrCreateDeliveryCode(parcelId, phone) {
   const type = `delivery:${parcelId}`;
-  const existing = await prisma.otpCode.findFirst({ where: { type, isUsed: false } });
-  if (existing) return { code: existing.codeHash, phone };
-  const code = generateDeliveryCode();
-  await prisma.otpCode.create({
-    data: { type, phone, codeHash: code, isUsed: false, expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) }
+  // Le SMS automatique et la route de livraison demandent le code au même
+  // instant : sans verrou, le destinataire recevait deux codes différents.
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM parcels WHERE id = ${parcelId}::uuid FOR UPDATE`;
+    const existing = await tx.otpCode.findFirst({
+      where: { type, isUsed: false },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }]
+    });
+    if (existing) return { code: existing.codeHash, phone };
+    const code = generateDeliveryCode();
+    await tx.otpCode.create({
+      data: { type, phone, codeHash: code, isUsed: false, expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) }
+    });
+    return { code, phone };
   });
-  return { code, phone };
 }
 
 export const clientDeliveryCode = handle('parcel.deliveryCode', async (req, res) => {
@@ -2287,24 +2325,31 @@ export const driverDeliver = handle('driver.deliver', async (req, res) => {
     locationLng = null
   } = req.body;
 
-  const otpRow = await prisma.otpCode.findFirst({
-    where: { type: `delivery:${parcel.id}`, isUsed: false }
-  });
+  // Des colis en cours portent encore deux codes déjà envoyés : les deux valent.
+  const activeCodes = { type: `delivery:${parcel.id}`, isUsed: false };
+  const otpRows = await prisma.otpCode.findMany({ where: activeCodes });
   const submitted = String(otp || '').trim();
-  if (!otpRow || !submitted || submitted !== otpRow.codeHash) {
-    if (otpRow) {
-      await prisma.otpCode.update({
-        where: { id: otpRow.id },
-        data: { attempts: { increment: 1 } }
-      });
+  if (!submitted || !otpRows.some((row) => row.codeHash === submitted)) {
+    await prisma.otpCode.updateMany({
+      where: activeCodes,
+      data: { attempts: { increment: 1 } }
+    });
+    // Au-delà de 15 erreurs, le code est remplacé : quatre chiffres ne doivent
+    // pas pouvoir être devinés en les essayant tous.
+    const retired = await prisma.otpCode.updateMany({
+      where: { ...activeCodes, attempts: { gte: 15 } }, data: { isUsed: true }
+    });
+    if (retired.count) {
+      await deliverPinAutoSend(parcel);
+      throw new ConflictError('Trop d’essais. Un nouveau code est disponible chez l’expéditeur et le destinataire.');
     }
     throw new ValidationError(
       [{ path: 'otp', message: 'Code de livraison incorrect' }],
       'Code de livraison incorrect'
     );
   }
-  await prisma.otpCode.update({
-    where: { id: otpRow.id },
+  await prisma.otpCode.updateMany({
+    where: activeCodes,
     data: { isUsed: true }
   });
 
@@ -2607,7 +2652,7 @@ export const trackParcel = handle('public.trackParcel', async (req, res) => {
     message: 'Suivi colis',
     data: {
       parcel: serializePublicTrackingParcel(parcel),
-      events: parcel.events.map(serializeParcelEvent),
+      events: parcel.events.map(serializePublicParcelEvent),
       driverLocation,
       eta,
       anomalies
@@ -2825,7 +2870,7 @@ async function buildPublicAnomalies(
 
 export const publicParcelEvents = handle('public.parcelEvents', async (req, res) => {
   const events = await prisma.parcelEvent.findMany({ where: { parcelId: req.params.parcelId }, orderBy: { createdAt: 'asc' } });
-  return ok(res, { message: 'Evenements colis', data: { events: events.map(serializeParcelEvent) } });
+  return ok(res, { message: 'Evenements colis', data: { events: events.map(serializePublicParcelEvent) } });
 });
 
 export const publicParcelBids = handle('public.parcelBids', async (req, res) => {
@@ -2835,7 +2880,11 @@ export const publicParcelBids = handle('public.parcelBids', async (req, res) => 
     include: { driver: true, negotiationMessages: { orderBy: { createdAt: 'asc' } } },
     orderBy: { createdAt: 'desc' }
   });
-  const serialized = bids.map(serializePublicBid);
+  const owner = req.user && await prisma.parcel.count({ where: { id: req.params.parcelId, senderId: req.user.id } });
+  // Le texte et la voix peuvent contenir un numéro : ils restent entre les parties.
+  const serialized = bids.map((bid) => (owner || isStaff(req.user) || bid.driverId === req.user?.id
+    ? serializePublicBid(bid)
+    : { ...serializePublicBid(bid), message: null, responseMessage: null, lastMessage: null, audioUrl: null }));
   // Scoring additif : si le flag est désactivé ou si le scoring échoue, on
   // retombe sur l'ordre chronologique existant (non-breaking).
   try {
@@ -2888,18 +2937,35 @@ export const deliveryProof = handle('parcel.proof', async (req, res) => {
 });
 
 async function pricingConfig() {
-  const [baseFee, pricePerKg, urgentFee, insuranceFee] = await Promise.all([
+  const [baseFee, pricePerKg, pricePerKm, urgentFee, insuranceFee] = await Promise.all([
     getConfigValue('pricing.baseFee', 1000),
     getConfigValue('pricing.pricePerKg', 500),
+    // Nul par défaut : aucun tarif ne change tant que l'administration ne le fixe pas.
+    getConfigValue('pricing.pricePerKm', 0),
     getConfigValue('pricing.urgentFee', 1000),
     getConfigValue('pricing.insuranceFee', 1000)
   ]);
   return {
     baseFee: number(baseFee, 1000),
     pricePerKg: number(pricePerKg, 500),
+    pricePerKm: number(pricePerKm, 0),
     urgentFee: number(urgentFee, 1000),
     insuranceFee: number(insuranceFee, 1000)
   };
+}
+
+async function estimateDistanceFee({ departureZoneId, arrivalZoneId }, pricePerKm) {
+  if (!(pricePerKm > 0) || !UUID_PATTERN.test(departureZoneId ?? '') || !UUID_PATTERN.test(arrivalZoneId ?? '')) return 0;
+  const zones = await prisma.zone.findMany({
+    where: { id: { in: [departureZoneId, arrivalZoneId] } }, select: { id: true, latitude: true, longitude: true }
+  });
+  const from = zones.find((zone) => zone.id === departureZoneId);
+  const to = zones.find((zone) => zone.id === arrivalZoneId);
+  if ([from?.latitude, from?.longitude, to?.latitude, to?.longitude].some((value) => value == null)) return 0;
+  const { routeFactor } = await readEtaConfig();
+  const km = distanceKm(Number(from.latitude), Number(from.longitude), Number(to.latitude), Number(to.longitude)) * routeFactor;
+  // Arrondi à 50 FCFA : un prix que l'on peut payer en espèces.
+  return Math.round((km * pricePerKm) / 50) * 50;
 }
 
 export const estimateParcel = handle('parcel.estimate', async (req, res) => {
@@ -2907,7 +2973,8 @@ export const estimateParcel = handle('parcel.estimate', async (req, res) => {
   const pricing = await pricingConfig();
   const urgentFee = req.body.isUrgent ? pricing.urgentFee : 0;
   const insuranceFee = req.body.isInsured ? pricing.insuranceFee : 0;
-  const total = pricing.baseFee + weight * pricing.pricePerKg + urgentFee + insuranceFee;
+  const distanceFee = await estimateDistanceFee(req.body, pricing.pricePerKm);
+  const total = pricing.baseFee + weight * pricing.pricePerKg + distanceFee + urgentFee + insuranceFee;
   return ok(res, {
     message: 'Estimation prix',
     data: {
@@ -2916,6 +2983,7 @@ export const estimateParcel = handle('parcel.estimate', async (req, res) => {
         currency: 'XOF',
         baseFee: pricing.baseFee,
         pricePerKg: pricing.pricePerKg,
+        distanceFee,
         urgentFee,
         insuranceFee
       }
@@ -2929,6 +2997,9 @@ export const estimateParcel = handle('parcel.estimate', async (req, res) => {
 
 export const createBid = handle('bid.create', async (req, res) => {
   await assertDriverVerified(req);
+  if (!(Number(req.body.price) > 0) || Number(req.body.price) >= 1e10) {
+    throw new ValidationError([{ path: 'price', message: 'Un prix valide est requis' }]);
+  }
   const parcel = await prisma.parcel.findFirst({ where: { id: req.body.parcelId, status: 'free', isFreeForBidding: true } });
   if (!parcel) throw new NotFoundError('Annonce introuvable');
   const bid = await prisma.$transaction(async (tx) => {
@@ -2956,13 +3027,11 @@ export const createBid = handle('bid.create', async (req, res) => {
 
 export const acceptBid = handle('bid.accept', async (req, res) => {
   const parcel = await findAccessibleParcel(req.user, req.params.parcelId);
-  const bid = await prisma.bid.findFirst({ where: { id: req.params.bidId, parcelId: parcel.id }, include: { driver: true } });
-  if (!bid) throw new NotFoundError('Offre introuvable');
-  if (lastOfferSide(bid) === 'client') {
-    throw new ConflictError('Vous avez fait la dernière proposition : attendez la réponse du chauffeur');
-  }
-
   const result = await prisma.$transaction(async (tx) => {
+    const bid = await lockOpenBid(tx, parcel.id, req.params.bidId);
+    if (lastOfferSide(bid) === 'client') {
+      throw new ConflictError('Vous avez fait la dernière proposition : attendez la réponse du chauffeur');
+    }
     await assertCanAcceptNewDelivery(tx, bid.driverId);
 
     await tx.bid.updateMany({ where: { parcelId: parcel.id, id: { not: bid.id } }, data: { status: 'rejected', respondedAt: new Date() } });
@@ -3018,12 +3087,14 @@ export const acceptBid = handle('bid.accept', async (req, res) => {
 
 export const rejectBid = handle('bid.reject', async (req, res) => {
   const parcel = await findAccessibleParcel(req.user, req.params.parcelId);
-  const bid = await prisma.bid.update({
-    where: { id: req.params.bidId },
-    data: { status: 'rejected', responseMessage: req.body.responseMessage, respondedAt: new Date() },
-    include: { driver: true }
+  const bid = await prisma.$transaction(async (tx) => {
+    const open = await lockOpenBid(tx, parcel.id, req.params.bidId);
+    return tx.bid.update({
+      where: { id: open.id },
+      data: { status: 'rejected', responseMessage: req.body.responseMessage, respondedAt: new Date() },
+      include: { driver: true }
+    });
   });
-  if (bid.parcelId !== parcel.id) throw new ForbiddenError('Offre invalide pour ce colis');
   return ok(res, { message: 'Offre rejetee', data: { bid: serializeBid(bid) } });
 });
 
@@ -3056,7 +3127,7 @@ export const clientBidsReceived = handle('bid.clientReceived', async (req, res) 
     })
   ]);
   const data = bids.map((b) => ({
-    ...serializeBid(b),
+    ...serializeBid(b, { viewer: req.user }),
     parcel: b.parcel
       ? { id: b.parcel.id, trackingNumber: b.parcel.trackingNumber, status: b.parcel.status, receiverName: b.parcel.receiverName }
       : null
@@ -3081,7 +3152,7 @@ export const driverBidsSent = handle('bid.driverSent', async (req, res) => {
       take: limit
     })
   ]);
-  return ok(res, { message: 'Offres envoyees', data: { bids: bids.map(serializeBid) }, meta: paginationMeta({ page, limit, total }) });
+  return ok(res, { message: 'Offres envoyees', data: { bids: bids.map(b => serializeBid(b, { viewer: req.user })) }, meta: paginationMeta({ page, limit, total }) });
 });
 
 // ============================================================
@@ -3159,7 +3230,7 @@ export const getBidNegotiation = handle('bid.negotiation.get', async (req, res) 
           id: bid.driver.id,
           fullName: bid.driver.fullName,
           profilePhoto: bid.driver.profilePhoto,
-          phone: bid.driver.phone,
+          phone: bid.status === 'accepted' ? bid.driver.phone : undefined,
           rating: bid.driver.rating
         },
         parcel: {
@@ -3205,12 +3276,12 @@ export const clientCounterBid = handle('bid.counter', async (req, res) => {
   const { bidId } = req.params;
   const { price, message } = req.body;
 
-  if (!price || Number(price) <= 0) {
+  if (!(Number(price) > 0) || Number(price) >= 1e10) {
     throw new ValidationError([{ path: 'price', message: 'Un prix valide est requis' }]);
   }
 
   const result = await prisma.$transaction(async (tx) => {
-    const bid = await tx.bid.findFirst({
+    const found = await tx.bid.findFirst({
       where: {
         id: bidId,
         parcel: { senderId: req.user.id }
@@ -3218,9 +3289,10 @@ export const clientCounterBid = handle('bid.counter', async (req, res) => {
       include: { parcel: true, driver: true }
     });
 
-    if (!bid) {
+    if (!found) {
       throw new NotFoundError('Offre introuvable ou non autorisée');
     }
+    const bid = await lockOpenBid(tx, found.parcelId, bidId);
 
     if (bid.status !== 'pending' && bid.status !== 'countered') {
       throw new ConflictError('Cette offre n\'est plus négociable');
@@ -3291,7 +3363,7 @@ export const driverRespondCounter = handle('bid.respondCounter', async (req, res
   const accept = req.body.accept === true || action === 'accept';
 
   const result = await prisma.$transaction(async (tx) => {
-    const bid = await tx.bid.findFirst({
+    const found = await tx.bid.findFirst({
       where: {
         id: bidId,
         driverId: req.user.id
@@ -3299,9 +3371,10 @@ export const driverRespondCounter = handle('bid.respondCounter', async (req, res
       include: { parcel: true, driver: true }
     });
 
-    if (!bid) {
+    if (!found) {
       throw new NotFoundError('Offre introuvable ou non autorisée');
     }
+    const bid = await lockOpenBid(tx, found.parcelId, bidId);
 
     if (bid.status !== 'countered') {
       throw new ConflictError('Cette offre n\'est plus négociable');
@@ -3365,7 +3438,7 @@ export const driverRespondCounter = handle('bid.respondCounter', async (req, res
         priority: 'high'
       });
 
-    } else if (price) {
+    } else if (Number(price) > 0 && Number(price) < 1e10) {
       updatedBid = await tx.bid.update({
         where: { id: bidId },
         data: {
@@ -3426,7 +3499,7 @@ export const clientAcceptBid = handle('bid.clientAccept', async (req, res) => {
   const { bidId } = req.params;
 
   const result = await prisma.$transaction(async (tx) => {
-    const bid = await tx.bid.findFirst({
+    const found = await tx.bid.findFirst({
       where: {
         id: bidId,
         parcel: { senderId: req.user.id }
@@ -3434,9 +3507,10 @@ export const clientAcceptBid = handle('bid.clientAccept', async (req, res) => {
       include: { parcel: true, driver: true }
     });
 
-    if (!bid) {
+    if (!found) {
       throw new NotFoundError('Offre introuvable ou non autorisée');
     }
+    const bid = await lockOpenBid(tx, found.parcelId, bidId);
 
     if (bid.status === 'accepted') {
       throw new ConflictError('Cette offre est déjà acceptée');
@@ -4600,17 +4674,34 @@ export const listAddresses = handle('addresses.list', async (req, res) => {
   return ok(res, { message: 'Adresses', data: { addresses } });
 });
 
+// Champs du carnet uniquement : l'identifiant et le propriétaire ne viennent
+// jamais du terminal (l'app renvoie l'adresse entière, dates comprises).
+const ADDRESS_FIELDS = ['label', 'address', 'city', 'region', 'latitude', 'longitude', 'isDefault'];
+const addressData = (body) => Object.fromEntries(
+  ADDRESS_FIELDS.filter((field) => body?.[field] !== undefined).map((field) => [field, body[field]])
+);
+
 export const createAddress = handle('addresses.create', async (req, res) => {
+  const data = addressData(req.body);
+  if (typeof data.address !== 'string' || !data.address.trim()) {
+    throw new ValidationError([{ path: 'address', message: 'Adresse requise' }]);
+  }
   const address = await prisma.$transaction(async (tx) => {
-    if (req.body.isDefault) await tx.address.updateMany({ where: { userId: req.user.id }, data: { isDefault: false } });
-    return tx.address.create({ data: { ...req.body, userId: req.user.id } });
+    if (data.isDefault) await tx.address.updateMany({ where: { userId: req.user.id }, data: { isDefault: false } });
+    return tx.address.create({ data: { ...data, userId: req.user.id } });
   });
   return ok(res, { status: 201, message: 'Adresse creee', data: { address } });
 });
 
 export const updateAddress = handle('addresses.update', async (req, res) => {
-  const address = await prisma.address.update({ where: { id: req.params.addressId }, data: req.body });
-  if (address.userId !== req.user.id) throw new ForbiddenError('Adresse non autorisee');
+  const data = addressData(req.body);
+  const address = await prisma.$transaction(async (tx) => {
+    // Le propriétaire est vérifié avant toute écriture.
+    const owned = await tx.address.findFirst({ where: { id: req.params.addressId, userId: req.user.id } });
+    if (!owned) throw new NotFoundError('Adresse introuvable');
+    if (data.isDefault) await tx.address.updateMany({ where: { userId: req.user.id }, data: { isDefault: false } });
+    return tx.address.update({ where: { id: owned.id }, data });
+  });
   return ok(res, { message: 'Adresse mise a jour', data: { address } });
 });
 
@@ -5641,7 +5732,7 @@ export const driverRatings = handle('ratings.driver', async (req, res) => {
   const where = { driverId: req.params.driverId };
   const [total, ratings] = await Promise.all([
     prisma.rating.count({ where }),
-    prisma.rating.findMany({ where, include: { author: true }, orderBy: { createdAt: 'desc' }, skip, take: limit })
+    prisma.rating.findMany({ where, include: { author: { select: { id: true, fullName: true, profilePhoto: true } } }, orderBy: { createdAt: 'desc' }, skip, take: limit })
   ]);
   return ok(res, { message: 'Notes chauffeur', data: { ratings }, meta: paginationMeta({ page, limit, total }) });
 });
@@ -5675,7 +5766,7 @@ export const searchParcels = handle('search.parcels', async (req, res) => {
   if (req.user.role === 'client') where.senderId = req.user.id;
   if (req.user.role === 'driver') where.driverId = req.user.id;
   const parcels = await prisma.parcel.findMany({ where, include: parcelInclude, orderBy: { createdAt: 'desc' }, take: 50 });
-  return ok(res, { message: 'Recherche colis', data: { parcels: parcels.map(serializeParcel) } });
+  return ok(res, { message: 'Recherche colis', data: { parcels: parcels.map(p => serializeParcel(p, { viewer: req.user })) } });
 });
 
 export const vehicleTypes = handle('vehicles.types', async (_req, res) =>
@@ -5910,7 +6001,7 @@ const ADVERTISEMENT_EDITABLE_ID_FIELDS = [
 // anciennes annonces rattachées uniquement à un garage.
 const advertisementLocationInclude = {
   departureZone: true, arrivalZone: true,
-  departureGarage: true, arrivalGarage: true
+  departureGarage: true, arrivalGarage: true, transitLine: true
 };
 
 const ADVERTISEMENT_EDITABLE_STATUSES = ['open'];
@@ -5975,14 +6066,14 @@ export const listAdvertisements = handle('advertisements.list', async (req, res)
     const matches = candidates.flatMap(ad => {
       const itinerary = ad.metadata?.itinerary;
       if (!itinerary || (serviceType && itinerary.serviceType !== serviceType) ||
-          (lineNumber && itinerary.lineNumber !== String(lineNumber).trim())) return [];
+          (lineNumber && !matchesTransport(ad, lineNumber))) return [];
       if (new Date(itinerary.stops.at(-1).scheduledAt).getTime() <= Date.now()) return [];
       let segment = null;
       if (routeSearch) {
         try { segment = assertSegmentCapacity(ad, { departureZoneId: pickupZoneId, arrivalZoneId: dropoffZoneId, weight }, ad.offers.filter(o => o.status === 'accepted')); }
         catch (error) { if (error instanceof ConflictError) return []; throw error; }
       }
-      return [{ ...serializeAdvertisement(ad), matchingSegment: segment }];
+      return [{ ...serializeAdvertisement(ad, { viewer: req.user }), matchingSegment: segment }];
     });
     return ok(res, { message: 'Trajets compatibles', data: { advertisements: matches.slice(skip, skip + limit) }, meta: paginationMeta({ page, limit, total: matches.length }) });
   }
@@ -5990,12 +6081,12 @@ export const listAdvertisements = handle('advertisements.list', async (req, res)
     prisma.advertisement.count({ where }),
     prisma.advertisement.findMany({ where, include: { ...advertisementLocationInclude, driver: { include: { garage: true } }, offers: true }, orderBy: { createdAt: 'desc' }, skip, take: limit })
   ]);
-  return ok(res, { message: 'Annonces', data: { advertisements: advertisements.map(serializeAdvertisement) }, meta: paginationMeta({ page, limit, total }) });
+  return ok(res, { message: 'Annonces', data: { advertisements: advertisements.map(a => serializeAdvertisement(a, { viewer: req.user })) }, meta: paginationMeta({ page, limit, total }) });
 });
 
 export const myAdvertisements = handle('advertisements.my', async (req, res) => {
   const advertisements = await prisma.advertisement.findMany({ where: { driverId: req.user.id }, include: { ...advertisementLocationInclude, driver: true, offers: { include: { client: true, parcel: { include: { media: true } } } } }, orderBy: { createdAt: 'desc' } });
-  return ok(res, { message: 'Mes annonces', data: { advertisements: advertisements.map(serializeAdvertisement) } });
+  return ok(res, { message: 'Mes annonces', data: { advertisements: advertisements.map(a => serializeAdvertisement(a, { viewer: req.user })) } });
 });
 
 export const createAdvertisement = handle('advertisements.create', async (req, res) => {
@@ -6050,7 +6141,7 @@ export const createAdvertisement = handle('advertisements.create', async (req, r
     return created;
   });
 
-  return ok(res, { status: 201, message: 'Annonce creee', data: { advertisement: serializeAdvertisement(advertisement) } });
+  return ok(res, { status: 201, message: 'Annonce creee', data: { advertisement: serializeAdvertisement(advertisement, { viewer: req.user }) } });
 });
 
 export const advertisementDetail = handle('advertisements.detail', async (req, res) => {
@@ -6063,7 +6154,7 @@ export const advertisementDetail = handle('advertisements.detail', async (req, r
     }
   });
   if (!advertisement) throw new NotFoundError('Annonce introuvable');
-  return ok(res, { message: 'Detail annonce', data: { advertisement: serializeAdvertisement(advertisement) } });
+  return ok(res, { message: 'Detail annonce', data: { advertisement: serializeAdvertisement(advertisement, { viewer: req.user }) } });
 });
 
 export const updateAdvertisement = handle('advertisements.update', async (req, res) => {
@@ -6114,7 +6205,7 @@ export const updateAdvertisement = handle('advertisements.update', async (req, r
   if (changedFields.length === 0) {
     return ok(res, {
       message: 'Annonce inchangee',
-      data: { advertisement: serializeAdvertisement(advertisement) }
+      data: { advertisement: serializeAdvertisement(advertisement, { viewer: req.user }) }
     });
   }
 
@@ -6158,7 +6249,7 @@ export const updateAdvertisement = handle('advertisements.update', async (req, r
     return result;
   });
 
-  return ok(res, { message: 'Annonce mise a jour', data: { advertisement: serializeAdvertisement(updated) } });
+  return ok(res, { message: 'Annonce mise a jour', data: { advertisement: serializeAdvertisement(updated, { viewer: req.user }) } });
 });
 
 export const deleteAdvertisement = handle('advertisements.delete', async (req, res) => {
@@ -6212,7 +6303,7 @@ export const closeAdvertisement = handle('advertisements.close', async (req, res
   if (advertisement.status !== 'open') {
     return ok(res, {
       message: 'Annonce deja fermee',
-      data: { advertisement: serializeAdvertisement(advertisement) }
+      data: { advertisement: serializeAdvertisement(advertisement, { viewer: req.user }) }
     });
   }
 
@@ -6271,7 +6362,7 @@ export const closeAdvertisement = handle('advertisements.close', async (req, res
     return result;
   });
 
-  return ok(res, { message: 'Annonce fermee', data: { advertisement: serializeAdvertisement(closed) } });
+  return ok(res, { message: 'Annonce fermee', data: { advertisement: serializeAdvertisement(closed, { viewer: req.user }) } });
 });
 
 export const createAdvertisementOffer = handle('advertisements.offerCreate', async (req, res) => {
@@ -6356,15 +6447,15 @@ export const createAdvertisementOffer = handle('advertisements.offerCreate', asy
     });
     return created;
   });
-  return ok(res, { status: 201, message: 'Offre envoyee', data: { offer: serializeAdvertisementOffer(offer) } });
+  return ok(res, { status: 201, message: 'Offre envoyee', data: { offer: serializeAdvertisementOffer(offer, { viewer: req.user }) } });
 });
 
 export const advertisementOffers = handle('advertisements.offers', async (req, res) => {
   const advertisement = await prisma.advertisement.findUnique({ where: { id: req.params.advertisementId } });
   if (!advertisement) throw new NotFoundError('Annonce introuvable');
   if (req.user.role !== 'super_admin' && advertisement.driverId !== req.user.id) throw new ForbiddenError('Annonce non autorisee');
-  const offers = await prisma.advertisementOffer.findMany({ where: { advertisementId: advertisement.id }, include: { client: true, parcel: true }, orderBy: { createdAt: 'desc' } });
-  return ok(res, { message: 'Offres annonce', data: { offers: offers.map(serializeAdvertisementOffer) } });
+  const offers = await prisma.advertisementOffer.findMany({ where: { advertisementId: advertisement.id }, include: { advertisement: true, client: true, parcel: true }, orderBy: { createdAt: 'desc' } });
+  return ok(res, { message: 'Offres annonce', data: { offers: offers.map(o => serializeAdvertisementOffer(o, { viewer: req.user })) } });
 });
 
 // OPS-4 — Dashboard pilote 14 jours agrégeant les flux Phase 1-6.
@@ -7132,7 +7223,7 @@ export const advertisementManifest = handle('advertisements.manifest', async (re
 
   const unassigned = [];
   for (const offer of offers) {
-    const serialized = serializeAdvertisementOffer(offer);
+    const serialized = serializeAdvertisementOffer(offer, { viewer: req.user });
     let placed = false;
     if (offer.boardingStopOrder !== null && stopByOrder.has(offer.boardingStopOrder)) {
       stopByOrder.get(offer.boardingStopOrder).picked.push(serialized);
@@ -7358,7 +7449,7 @@ export const acceptAdvertisementOffer = handle('advertisements.offerAccept', asy
   return ok(res, {
     message: 'Offre acceptee et colis assigne au chauffeur',
     data: {
-      offer: serializeAdvertisementOffer(result.offer),
+      offer: serializeAdvertisementOffer(result.offer, { viewer: req.user }),
       parcel: serializeParcel(result.parcel),
       event: serializeParcelEvent(result.event)
     }
@@ -7371,7 +7462,7 @@ export const rejectAdvertisementOffer = handle('advertisements.offerReject', asy
   const offer = await prisma.$transaction(async (tx) => {
     const current = await tx.advertisementOffer.findFirst({
       where: { id: req.params.offerId, advertisementId: advertisement.id },
-      include: { client: true }
+      include: { advertisement: true, client: true }
     });
     if (!current) throw new NotFoundError('Offre introuvable pour cette annonce');
     if (current.status === 'accepted') {
@@ -7384,7 +7475,7 @@ export const rejectAdvertisementOffer = handle('advertisements.offerReject', asy
     const updated = await tx.advertisementOffer.update({
       where: { id: current.id },
       data: { status: 'rejected', responseMessage: req.body.responseMessage, respondedAt: new Date() },
-      include: { client: true }
+      include: { advertisement: true, client: true }
     });
 
     await notify(tx, {
@@ -7407,7 +7498,33 @@ export const rejectAdvertisementOffer = handle('advertisements.offerReject', asy
 
     return updated;
   });
-  return ok(res, { message: 'Offre traitee', data: { offer: serializeAdvertisementOffer(offer) } });
+  return ok(res, { message: 'Offre traitee', data: { offer: serializeAdvertisementOffer(offer, { viewer: req.user }) } });
+});
+
+// Les prix successifs sont déjà tracés dans le journal d'audit de l'offre :
+// il suffit à reconstituer le fil, du premier prix au dernier.
+export const advertisementOfferNegotiations = handle('advertisements.offerNegotiations', async (req, res) => {
+  const offer = await prisma.advertisementOffer.findFirst({
+    where: { id: req.params.offerId, advertisementId: req.params.advertisementId },
+    include: { advertisement: { select: { driverId: true } } }
+  });
+  const driverId = offer?.advertisement.driverId;
+  if (!offer || (!isStaff(req.user) && ![offer.clientId, driverId].includes(req.user.id))) {
+    throw new NotFoundError('Offre introuvable');
+  }
+  const steps = await prisma.auditLog.findMany({
+    where: { entityType: 'advertisement_offer', entityId: offer.id, action: 'advertisement.offer.negotiate' },
+    orderBy: { createdAt: 'asc' }
+  });
+  const line = (id, userId, price, message, createdAt) => ({
+    id, fromUserId: userId, fromUserRole: userId === driverId ? 'driver' : 'client', price: Number(price), message, createdAt
+  });
+  const last = steps.length - 1;
+  return ok(res, { message: 'Négociation', data: { negotiations: [
+    line(offer.id, offer.clientId, steps[0]?.beforeData?.price ?? offer.price, offer.message, offer.createdAt),
+    ...steps.map((step, i) => line(step.id, step.actorId, step.afterData?.price ?? offer.price,
+      i === last ? offer.responseMessage : null, step.createdAt))
+  ] } });
 });
 
 export const negotiateAdvertisementOffer = handle('advertisements.offerNegotiate', async (req, res) => {
@@ -7417,6 +7534,8 @@ export const negotiateAdvertisementOffer = handle('advertisements.offerNegotiate
   }
 
   const offer = await prisma.$transaction(async (tx) => {
+    // Même verrou que l'acceptation : le prix ne change plus pendant l'accord.
+    await tx.$queryRaw`SELECT id FROM advertisements WHERE id = ${req.params.advertisementId}::uuid FOR UPDATE`;
     const current = await tx.advertisementOffer.findFirst({
       where: { id: req.params.offerId, advertisementId: req.params.advertisementId },
       include: { advertisement: { select: { driverId: true, status: true } } }
@@ -7459,7 +7578,7 @@ export const negotiateAdvertisementOffer = handle('advertisements.offerNegotiate
         lastOfferBy: viewerRole,
         respondedAt: new Date()
       },
-      include: { client: true, parcel: { include: { media: true } } }
+      include: { advertisement: true, client: true, parcel: { include: { media: true } } }
     });
 
     await notify(tx, {
@@ -7484,7 +7603,7 @@ export const negotiateAdvertisementOffer = handle('advertisements.offerNegotiate
     return updated;
   });
 
-  return ok(res, { message: 'Prix negocie', data: { offer: serializeAdvertisementOffer(offer) } });
+  return ok(res, { message: 'Prix negocie', data: { offer: serializeAdvertisementOffer(offer, { viewer: req.user }) } });
 });
 
 export const advertisementStats = handle('advertisements.stats', async (req, res) => {
@@ -7838,7 +7957,7 @@ export const garageMonthlyReport = handle('garage.reportMonthly', async (req, re
 
 export const garageExport = handle('garage.export', async (req, res) => {
   const parcels = await prisma.parcel.findMany({ where: { OR: [{ departureGarageId: req.user.garageId }, { arrivalGarageId: req.user.garageId }] }, include: parcelInclude });
-  return ok(res, { message: 'Export zone', data: { data: parcels.map(serializeParcel) } });
+  return ok(res, { message: 'Export zone', data: { data: parcels.map(p => serializeParcel(p, { viewer: req.user })) } });
 });
 
 export const superAdminDailyReport = handle('super.reportDaily', async (req, res) => {
@@ -8012,7 +8131,7 @@ export const superAdminResetUserPin = handle('super.userResetPin', async (req, r
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user || user.status === 'deleted') throw new NotFoundError('Utilisateur introuvable');
 
-  const pin = String(Math.floor(100000 + Math.random() * 900000));
+  const pin = String(randomInt(100000, 1000000));
   const pinHash = await bcrypt.hash(pin, 12);
 
   await prisma.$transaction(async (tx) => {
@@ -9402,6 +9521,9 @@ export const updateSystemConfig = handle('super.configUpdate', async (req, res) 
   if (entries.some(([key]) => /^(site|social|business)\./.test(key))) {
     throw new ValidationError([{ path: 'body', message: 'Utilisez la configuration système du super administrateur.' }]);
   }
+  // Les secrets ont leurs écrans dédiés, qui les masquent et les tracent.
+  const secret = entries.find(([key]) => PROTECTED_WRITE_KEYS.has(key));
+  if (secret) throw new ValidationError([{ path: secret[0], message: 'Clé protégée : utilisez son écran dédié.' }]);
 
   // Validation des clés `cancellation.*` avant toute écriture : le serveur est
   // la source de vérité et refuse une configuration incohérente (motif mal
@@ -9424,13 +9546,19 @@ export const updateSystemConfig = handle('super.configUpdate', async (req, res) 
     });
   }
 
-  for (const [key, value] of entries) {
-    await prisma.systemConfig.upsert({
-      where: { key },
-      update: { value, updatedBy: req.user.id, updatedAt: new Date() },
-      create: { key, value, updatedBy: req.user.id }
+  // Tout ou rien : une coupure ne laisse pas une configuration à moitié écrite.
+  await prisma.$transaction(async (tx) => {
+    for (const [key, value] of entries) {
+      await tx.systemConfig.upsert({
+        where: { key },
+        update: { value, updatedBy: req.user.id, updatedAt: new Date() },
+        create: { key, value, updatedBy: req.user.id }
+      });
+    }
+    await audit(tx, req, {
+      action: 'systemConfig.update', entityType: 'system_config', entityId: null, afterData: { keys: entries.map(([key]) => key) }
     });
-  }
+  });
 
   // Invalidation ciblée des caches des readers impactés : le TTL est de 10 s
   // mais un super-admin qui vient de modifier une valeur doit voir l'effet
@@ -10346,7 +10474,7 @@ export const getParcelFromAdvertisement = handle('advertisements.getParcel', asy
 
   return ok(res, {
     message: 'Colis récupéré',
-    data: { parcel: serializeParcel(parcel) }
+    data: { parcel: serializeParcel(parcel, { viewer: req.user }) }
   });
 });
 
